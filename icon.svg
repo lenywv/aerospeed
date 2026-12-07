@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#0e1d33"/>
+      <stop offset="100%" stop-color="#06090e"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="110" fill="url(#bg)"/>
+  <circle cx="256" cy="256" r="190" fill="none" stroke="#00e5ff" stroke-width="8" opacity="0.8"/>
+  <circle cx="256" cy="256" r="130" fill="none" stroke="#0077ff" stroke-width="4" stroke-dasharray="10 10" opacity="0.6"/>
+  <!-- Airplane Silhouette -->
+  <path d="M256 95 L272 175 L415 250 L415 285 L275 255 L275 350 L320 385 L320 415 L256 398 L192 415 L192 385 L237 350 L237 255 L97 285 L97 250 L240 175 Z" fill="#ffffff"/>
+</svg>

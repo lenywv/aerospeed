@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>AeroSpeed | In-Flight Offline GPS Speedometer</title>
+
+  <!-- PWA & Mobile Meta Tags -->
+  <link rel="manifest" href="./manifest.json">
+  <meta name="theme-color" content="#06090e">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="AeroSpeed">
+
+  <link rel="stylesheet" href="./leaflet.css">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+</head>
+<body>
+
+  <!-- Cockpit Header -->
+  <header>
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/>
+      </svg>
+      <div class="brand-title">AERO<span>SPEED</span></div>
+      <span id="flightPhaseBadge" class="phase-pill">GROUND</span>
+    </div>
+
+    <div class="header-status">
+      <!-- Install App Button -->
+      <button id="installAppBtn" class="btn-pill btn-pill-cyan" style="display: none;">
+        📲 INSTALL
+      </button>
+
+      <!-- GPS Status -->
+      <div id="gpsBadge" class="badge badge-searching" title="GPS Satellite Fix Status">
+        <span class="badge-dot"></span>
+        <span id="gpsStatusText">SEARCHING GPS</span>
+      </div>
+
+      <!-- Wake Lock Indicator (toggles active only when actually acquired) -->
+      <button id="wakeLockBadge" class="badge badge-btn" title="Tap to keep screen awake">
+        <span id="wakeLockText">🌙 AWAKE OFF</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Flight Display -->
+  <main>
+    <!-- Dismissible Window Seat Tip Banner -->
+    <div class="window-tip-banner" id="tipBanner">
+      <div class="window-tip-icon">✈️</div>
+      <div style="flex: 1;">
+        <strong>Window Seat Tip:</strong> Hold or rest your phone against the window to lock satellites. Keep <strong>Airplane Mode ON</strong> — GPS is receive-only and works 100% without internet.
+      </div>
+      <button id="dismissTipBtn" class="icon-close-btn" title="Dismiss tip" aria-label="Dismiss tip">✕</button>
+    </div>
+
+    <!-- Offline Route & Live ETA Planner -->
+    <section class="instrument-card route-card">
+      <div class="card-header">
+        <div class="card-label">FLIGHT ROUTE &amp; OFFLINE ETA</div>
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <span class="route-bearing" id="routeBearingText" style="display: none;">BRG ---°</span>
+          <button id="clearRouteBtn" class="unit-btn" style="display: none;">CLEAR</button>
+        </div>
+      </div>
+
+      <div class="route-inputs">
+        <input id="depAirportInput" class="route-input" list="airportList" placeholder="From (e.g. DEL, BOM, LHR)" autocomplete="off">
+        <button id="swapRouteBtn" class="map-ctrl-btn" title="Swap departure and arrival" aria-label="Swap airports">⇄</button>
+        <input id="arrAirportInput" class="route-input" list="airportList" placeholder="To (e.g. DXB, SIN, JFK)" autocomplete="off">
+      </div>
+      <datalist id="airportList"></datalist>
+
+      <!-- Live Route Progress (shown when route is set) -->
+      <div id="routeProgressPanel" class="route-progress-panel" style="display: none;">
+        <div class="route-endpoints">
+          <span id="routeDepCode" class="route-code">---</span>
+          <span id="routePercentText" class="route-pct">0%</span>
+          <span id="routeArrCode" class="route-code">---</span>
+        </div>
+        <div class="route-bar-track">
+          <div id="routeBarFill" class="route-bar-fill"></div>
+          <div id="routePlaneDot" class="route-plane-dot" style="left: 0%;">✈</div>
+        </div>
+        <div class="sub-metrics" style="margin-top: 10px; padding-top: 8px;">
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="routeRemDist">--- NM</div>
+            <div class="sub-metric-label">REMAINING</div>
+          </div>
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="routeEtaTime">--:--</div>
+            <div class="sub-metric-label">TIME LEFT</div>
+          </div>
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="routeTotalDist">--- NM</div>
+            <div class="sub-metric-label">ROUTE DIST</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- PFD Primary Gauges (Speed & Altitude) -->
+    <section class="pfd-grid">
+      <!-- Speed Card -->
+      <div class="instrument-card">
+        <div class="card-header">
+          <div class="card-label">GPS GROUND SPEED</div>
+          <div class="unit-selector" id="speedUnitSelector">
+            <button class="unit-btn active" data-unit="kts">KTS</button>
+            <button class="unit-btn" data-unit="kmh">KM/H</button>
+            <button class="unit-btn" data-unit="mph">MPH</button>
+            <button class="unit-btn" data-unit="mach">MACH</button>
+          </div>
+        </div>
+
+        <div class="primary-readout">
+          <div class="big-number" id="speedValue">0</div>
+          <div class="big-unit" id="speedUnit">KTS</div>
+        </div>
+
+        <!-- Dynamic Speed Tape -->
+        <div class="speed-tape-bar">
+          <div class="speed-tape-fill" id="speedTape"></div>
+        </div>
+
+        <div class="sub-metrics">
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="maxSpeedValue">0</div>
+            <div class="sub-metric-label">MAX SPEED</div>
+          </div>
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="avgSpeedValue">0</div>
+            <div class="sub-metric-label">AVG SPEED</div>
+          </div>
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="machEstimate">M 0.00</div>
+            <div class="sub-metric-label">GS MACH (EST)</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Altitude Card -->
+      <div class="instrument-card">
+        <div class="card-header">
+          <div class="card-label">GPS ALTITUDE (WGS84)</div>
+          <div class="unit-selector" id="altUnitSelector">
+            <button class="unit-btn active" data-unit="ft">FT</button>
+            <button class="unit-btn" data-unit="m">M</button>
+            <button class="unit-btn" data-unit="fl">FL</button>
+          </div>
+        </div>
+
+        <div class="altitude-display">
+          <div class="alt-readout-row">
+            <div class="alt-number" id="altValue">---</div>
+            <div class="alt-unit" id="altUnitLabel">FT</div>
+          </div>
+
+          <!-- Vertical Speed Indicator -->
+          <div class="vsi-indicator" id="vsiBadge">
+            <span class="vsi-arrow vsi-level" id="vsiArrow">━</span>
+            <span id="vsiText" class="vsi-text">LEVEL (0 FPM)</span>
+          </div>
+        </div>
+
+        <div class="sub-metrics">
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="maxAltValue">0</div>
+            <div class="sub-metric-label">MAX ALT</div>
+          </div>
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="isaTemp">15°C</div>
+            <div class="sub-metric-label">ISA OAT</div>
+          </div>
+          <div class="sub-metric">
+            <div class="sub-metric-val" id="climbStatus">LEVEL</div>
+            <div class="sub-metric-label">VSI TREND</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Secondary Navigation & Diagnostics -->
+    <section class="pfd-grid">
+      <!-- Compass / Track Angle -->
+      <div class="compass-card">
+        <div class="card-header" style="width: 100%;">
+          <div class="card-label">GROUND TRACK</div>
+          <div class="heading-readout" id="headingText">---°</div>
+        </div>
+
+        <div class="compass-wrapper">
+          <div class="compass-dial" id="compassDial">
+            <div class="compass-marker marker-n">N</div>
+            <div class="compass-marker marker-e">E</div>
+            <div class="compass-marker marker-s">S</div>
+            <div class="compass-marker marker-w">W</div>
+            <div class="compass-marker marker-ne">NE</div>
+            <div class="compass-marker marker-se">SE</div>
+            <div class="compass-marker marker-sw">SW</div>
+            <div class="compass-marker marker-nw">NW</div>
+          </div>
+          <!-- Centered airplane cursor -->
+          <svg class="compass-airplane" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"/>
+          </svg>
+        </div>
+        <div class="card-label" id="cardinalDirection">WAITING FOR MOTION</div>
+      </div>
+
+      <!-- Telemetry Quick Stats & G-Force -->
+      <div class="instrument-card" style="display: flex; flex-direction: column; justify-content: space-between;">
+        <div class="card-header">
+          <div class="card-label">FLIGHT TELEMETRY &amp; G-FORCE</div>
+          <span class="point-count-pill" id="pointCountText">0 PTS</span>
+        </div>
+
+        <div class="telemetry-grid">
+          <div class="mini-card">
+            <div class="sub-metric-label">DISTANCE</div>
+            <div class="mini-card-val" id="distCovered">0.0 NM</div>
+          </div>
+          <div class="mini-card">
+            <div class="sub-metric-label">ELAPSED</div>
+            <div class="mini-card-val" id="flightTimer">00:00:00</div>
+          </div>
+          <div class="mini-card">
+            <div class="sub-metric-label">GPS ACC</div>
+            <div class="mini-card-val" id="gpsAccuracy">±-- m</div>
+          </div>
+          <div class="mini-card">
+            <div class="sub-metric-label">G-FORCE</div>
+            <div class="mini-card-val" id="gForceValue">1.00 G</div>
+            <div class="g-peak-sub" id="gForcePeaks">1.00 / 1.00</div>
+          </div>
+        </div>
+
+        <div class="coords-bar">
+          <div class="coords-text">
+            <span style="color: var(--text-muted);">POS: </span>
+            <span id="coordsDisplay">--.----° N, --.----° E</span>
+          </div>
+          <button id="copyCoordsBtn" class="btn-small">COPY</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dual Engine Moving Map (Cached Detailed Map + Offline Vector Fallback) -->
+    <section class="flight-path-card" id="mapCard">
+      <div class="card-header">
+        <div class="card-label">IN-FLIGHT MOVING MAP</div>
+        <div class="unit-selector" id="mapEngineSelector">
+          <button class="unit-btn active" id="btnEngineLeaflet">🛰️ CACHED MAP</button>
+          <button class="unit-btn" id="btnEngineVector">🌐 VECTOR GLOBE</button>
+        </div>
+      </div>
+
+      <div class="map-toolbar">
+        <!-- Layer Selector (for Leaflet mode) -->
+        <div class="map-preset-group" id="layerSelectorGroup">
+          <button class="unit-btn active" data-layer="dark">DARK</button>
+          <button class="unit-btn" data-layer="satellite">SATELLITE</button>
+          <button class="unit-btn" data-layer="osm">STREETS</button>
+        </div>
+
+        <!-- Vector Presets & Zoom (for Vector mode) -->
+        <div class="map-preset-group" id="vectorPresetGroup" style="display: none;">
+          <button class="unit-btn active" id="btnMapWorld">WORLD</button>
+          <button class="unit-btn" id="btnMapRegional">REGIONAL</button>
+          <button class="unit-btn" id="btnMapClose">CLOSE</button>
+          <button class="unit-btn" id="btnZoomIn" title="Zoom In">+</button>
+          <button class="unit-btn" id="btnZoomOut" title="Zoom Out">−</button>
+        </div>
+
+        <div class="map-ctrl-group">
+          <button class="btn-small btn-small-cyan" id="btnOpenCacheModal">
+            📥 CACHE MAP
+          </button>
+          <button class="map-ctrl-btn" id="btnRecenter" title="Center on Aircraft">🎯</button>
+        </div>
+      </div>
+
+      <!-- Pre-Cache Flight Tiles Drawer -->
+      <div id="cacheDrawer" class="cache-drawer" style="display: none;">
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+          <strong style="color: var(--accent-cyan); font-size: 0.78rem;">📥 OFFLINE MAP CACHER (USE ON WI-FI BEFORE BOARDING)</strong>
+          <button id="btnCloseCacheDrawer" class="icon-close-btn" aria-label="Close cacher">✕</button>
+        </div>
+        <div class="cache-hint">
+          Select a route above to cache only a slim <strong>Route Corridor</strong> (recommended, fast &amp; small), or pan/zoom the map and cache the visible view.
+        </div>
+        <div class="cache-zoom-row">
+          <span class="card-label" style="font-size: 0.68rem;">DETAIL LEVEL:</span>
+          <div class="unit-selector" id="cacheZoomSelector">
+            <button class="unit-btn active" data-range="cruise">CRUISE (Z3–Z6)</button>
+            <button class="unit-btn" data-range="regional">REGIONAL (Z4–Z8)</button>
+            <button class="unit-btn" data-range="local">AIRPORT (Z7–Z10)</button>
+          </div>
+        </div>
+        <div class="cache-actions">
+          <button class="btn btn-primary" id="btnCacheRouteCorridor" style="font-size: 0.74rem; padding: 7px 10px; display: none;">
+            ✈️ CACHE ROUTE CORRIDOR
+          </button>
+          <button class="btn btn-primary" id="btnStartCacheTiles" style="font-size: 0.74rem; padding: 7px 10px;">
+            DOWNLOAD VISIBLE AREA
+          </button>
+          <button class="btn" id="btnCancelCacheTiles" style="font-size: 0.74rem; padding: 7px 10px; display: none; color: var(--accent-amber); border-color: var(--accent-amber);">
+            CANCEL
+          </button>
+          <button class="btn" id="btnClearTileCache" style="font-size: 0.74rem; padding: 7px 10px; color: var(--accent-red); border-color: rgba(255, 51, 75, 0.35);">
+            CLEAR (<span id="cacheSizeText">0 tiles</span>)
+          </button>
+        </div>
+        <!-- Progress Bar -->
+        <div id="cacheProgressContainer" style="display: none; margin-top: 8px;">
+          <div style="display: flex; justify-content: space-between; font-size: 0.7rem; font-family: var(--font-mono); margin-bottom: 4px;">
+            <span id="cacheProgressStatus">Downloading tiles...</span>
+            <span id="cacheProgressPercent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="cacheProgressBar" class="progress-fill"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Map Display Containers (separate interaction zones so Leaflet and Canvas never conflict) -->
+      <div class="canvas-container" id="mapViewport">
+        <div id="leafletMap" class="map-layer"></div>
+        <canvas id="flightCanvas" class="map-layer vector-canvas" style="display: none;"></canvas>
+
+        <div class="map-hud-overlay" id="mapHud">
+          <span id="mapHudText">CACHED MAP (DARK) • READY</span>
+          <span id="offlineNetBadge" class="net-pill">ONLINE</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live Altitude & Speed Flight Profile Chart -->
+    <section class="instrument-card">
+      <div class="card-header">
+        <div class="card-label">FLIGHT PROFILE (ALTITUDE &amp; SPEED)</div>
+        <div class="profile-legend">
+          <span class="legend-alt">━ ALT</span>
+          <span class="legend-spd">━ SPD</span>
+        </div>
+      </div>
+      <div class="profile-canvas-wrap">
+        <canvas id="profileCanvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Action Toolbar -->
+    <section class="control-bar">
+      <button class="btn btn-primary" id="recordFlightBtn">
+        <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>
+        <span id="recordBtnText">RECORD FLIGHT</span>
+      </button>
+
+      <button class="btn" id="resetFlightBtn" title="Clear current flight stats and track">
+        <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+        <span>NEW FLIGHT</span>
+      </button>
+
+      <button class="btn" id="exportGpxBtn">
+        <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/></svg>
+        <span>EXPORT GPX</span>
+      </button>
+
+      <button class="btn" id="hudModeBtn" title="Pure black mirrored HUD for window reflection at night">
+        <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>
+        <span>WINDOW HUD</span>
+      </button>
+
+      <button class="btn btn-amber" id="simModeBtn" title="Test app on the ground with a realistic jet climb and cruise">
+        <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        <span id="simBtnText">DEMO SIMULATOR</span>
+      </button>
+    </section>
+  </main>
+
+  <!-- Dedicated Pure-Black OLED Window HUD Overlay -->
+  <div id="hudOverlay" class="hud-overlay" style="display: none;">
+    <div class="hud-controls">
+      <button id="hudToggleMirrorBtn" class="btn-small btn-small-cyan">MIRROR: ON</button>
+      <button id="hudExitBtn" class="btn-small" style="color: var(--accent-red); border-color: var(--accent-red);">EXIT HUD ✕</button>
+    </div>
+    <div id="hudContent" class="hud-content hud-mirrored">
+      <div class="hud-speed-block">
+        <div class="hud-big-speed" id="hudSpeedValue">0</div>
+        <div class="hud-unit" id="hudSpeedUnit">KTS</div>
+      </div>
+      <div class="hud-secondary-row">
+        <div class="hud-stat">
+          <div class="hud-stat-label">ALTITUDE</div>
+          <div class="hud-stat-val" id="hudAltValue">--- FT</div>
+        </div>
+        <div class="hud-stat">
+          <div class="hud-stat-label">TRACK</div>
+          <div class="hud-stat-val" id="hudHeadingValue">---°</div>
+        </div>
+        <div class="hud-stat">
+          <div class="hud-stat-label">VSI</div>
+          <div class="hud-stat-val" id="hudVsiValue">0 FPM</div>
+        </div>
+        <div class="hud-stat" id="hudEtaBlock" style="display: none;">
+          <div class="hud-stat-label">ETA</div>
+          <div class="hud-stat-val" id="hudEtaValue">--:--</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./leaflet.js"></script>
+  <script src="./world-map-data.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

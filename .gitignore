@@ -1,0 +1,13 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.log
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+
+# Local secrets / deploy scripts
+.env
+*.pem
+*.key

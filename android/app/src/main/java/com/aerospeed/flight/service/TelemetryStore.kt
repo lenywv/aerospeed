@@ -1,0 +1,261 @@
+package com.aerospeed.flight.service
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.aerospeed.flight.data.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Central state coordinator shared by FlightTrackingService (background foreground service)
+ * and Compose UI screens. Uses throttled SQLite batching so flight tracks are crash-safe.
+ */
+object TelemetryStore {
+    private const val PREFS_NAME = "aerospeed_prefs_v3"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var assets: AssetRepository
+        private set
+    lateinit var maps: MapDownloadManager
+        private set
+    lateinit var db: FlightDatabase
+        private set
+    private lateinit var prefs: SharedPreferences
+
+    @Volatile private var initialized = false
+
+    private val _telemetry = MutableStateFlow(TelemetryState())
+    val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
+
+    private val _savedFlights = MutableStateFlow<List<FlightRecord>>(emptyList())
+    val savedFlights: StateFlow<List<FlightRecord>> = _savedFlights.asStateFlow()
+
+    // Pending DB batch flushed periodically (throttled, NEVER debounced!)
+    private val pendingDbPoints = mutableListOf<TrackPoint>()
+    private var lastDbFlushMs = 0L
+
+    fun init(appContext: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val ctx = appContext.applicationContext
+            prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            assets = AssetRepository(ctx)
+            maps = MapDownloadManager(ctx, assets)
+            db = FlightDatabase(ctx)
+            initialized = true
+
+            scope.launch {
+                assets.loadAll()
+                maps.refreshStatus()
+                restorePreferences()
+                refreshSavedFlights()
+            }
+        }
+    }
+
+    private fun restorePreferences() {
+        val speedUnit = runCatching {
+            SpeedUnit.valueOf(prefs.getString("speed_unit", SpeedUnit.KTS.name) ?: SpeedUnit.KTS.name)
+        }.getOrDefault(SpeedUnit.KTS)
+        val altUnit = runCatching {
+            AltUnit.valueOf(prefs.getString("alt_unit", AltUnit.FT.name) ?: AltUnit.FT.name)
+        }.getOrDefault(AltUnit.FT)
+        val theme = runCatching {
+            CockpitTheme.valueOf(prefs.getString("theme", CockpitTheme.GLASS_CYAN.name) ?: CockpitTheme.GLASS_CYAN.name)
+        }.getOrDefault(CockpitTheme.GLASS_CYAN)
+        val useMsl = prefs.getBoolean("use_msl", true)
+        val keepScreen = prefs.getBoolean("keep_screen", true)
+        val dep = assets.findAirportByCode(prefs.getString("dep_code", null))
+        val arr = assets.findAirportByCode(prefs.getString("arr_code", null))
+        val arc = if (dep != null && arr != null && dep.code != arr.code) {
+            AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, 96)
+        } else {
+            emptyList()
+        }
+
+        _telemetry.update {
+            it.copy(
+                speedUnit = speedUnit,
+                altUnit = altUnit,
+                cockpitTheme = theme,
+                useMslCorrection = useMsl,
+                keepScreenOn = keepScreen,
+                depAirport = dep,
+                arrAirport = arr,
+                routeArc = arc
+            )
+        }
+    }
+
+    fun updateTelemetry(transform: (TelemetryState) -> TelemetryState) {
+        _telemetry.update(transform)
+    }
+
+    fun setSpeedUnit(unit: SpeedUnit) {
+        prefs.edit().putString("speed_unit", unit.name).apply()
+        _telemetry.update { it.copy(speedUnit = unit) }
+    }
+
+    fun setAltUnit(unit: AltUnit) {
+        prefs.edit().putString("alt_unit", unit.name).apply()
+        _telemetry.update { it.copy(altUnit = unit) }
+    }
+
+    fun toggleTheme() {
+        val next = if (_telemetry.value.cockpitTheme == CockpitTheme.GLASS_CYAN) {
+            CockpitTheme.NIGHT_RED
+        } else {
+            CockpitTheme.GLASS_CYAN
+        }
+        prefs.edit().putString("theme", next.name).apply()
+        _telemetry.update { it.copy(cockpitTheme = next) }
+    }
+
+    fun toggleMslCorrection() {
+        val next = !_telemetry.value.useMslCorrection
+        prefs.edit().putBoolean("use_msl", next).apply()
+        _telemetry.update { it.copy(useMslCorrection = next) }
+    }
+
+    fun toggleKeepScreenOn() {
+        val next = !_telemetry.value.keepScreenOn
+        prefs.edit().putBoolean("keep_screen", next).apply()
+        _telemetry.update { it.copy(keepScreenOn = next) }
+    }
+
+    fun toggleBatterySaverDim() {
+        _telemetry.update { it.copy(batterySaverDim = !it.batterySaverDim) }
+    }
+
+    fun setHudOpen(open: Boolean) {
+        _telemetry.update { it.copy(hudOpen = open) }
+    }
+
+    fun cycleHudMirrorMode() {
+        val modes = HudMirrorMode.entries
+        val next = modes[(modes.indexOf(_telemetry.value.hudMirrorMode) + 1) % modes.size]
+        _telemetry.update { it.copy(hudMirrorMode = next) }
+    }
+
+    fun cycleHudColor() {
+        val colors = HudColor.entries
+        val next = colors[(colors.indexOf(_telemetry.value.hudColor) + 1) % colors.size]
+        _telemetry.update { it.copy(hudColor = next) }
+    }
+
+    fun setRoute(dep: Airport?, arr: Airport?) {
+        val arc = if (dep != null && arr != null && dep.code != arr.code) {
+            AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, 96)
+        } else {
+            emptyList()
+        }
+        prefs.edit()
+            .putString("dep_code", dep?.code)
+            .putString("arr_code", arr?.code)
+            .apply()
+        _telemetry.update {
+            it.copy(depAirport = dep, arrAirport = arr, routeArc = arc)
+        }
+    }
+
+    fun swapRoute() {
+        val cur = _telemetry.value
+        setRoute(cur.arrAirport, cur.depAirport)
+    }
+
+    fun resetGPeaks() {
+        val curG = _telemetry.value.gForce
+        _telemetry.update { it.copy(gMin = curG, gMax = curG) }
+    }
+
+    fun ensureActiveFlightId(isSimulated: Boolean): Long {
+        val cur = _telemetry.value
+        cur.activeFlightId?.let { return it }
+        val newId = db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
+        _telemetry.update { it.copy(activeFlightId = newId) }
+        refreshSavedFlights()
+        return newId
+    }
+
+    fun queueRecordedPoint(point: TrackPoint, forceFlush: Boolean = false) {
+        synchronized(pendingDbPoints) {
+            pendingDbPoints.add(point)
+        }
+        val now = System.currentTimeMillis()
+        if (forceFlush || (now - lastDbFlushMs) >= 5000L || pendingDbPoints.size >= 10) {
+            flushPendingPoints()
+        }
+    }
+
+    fun flushPendingPoints() {
+        val cur = _telemetry.value
+        val flightId = cur.activeFlightId ?: return
+        val batch: List<TrackPoint>
+        synchronized(pendingDbPoints) {
+            if (pendingDbPoints.isEmpty()) return
+            batch = ArrayList(pendingDbPoints)
+            pendingDbPoints.clear()
+        }
+        lastDbFlushMs = System.currentTimeMillis()
+        scope.launch {
+            db.appendPointsAndUpdateFlight(
+                flightId = flightId,
+                points = batch,
+                depCode = cur.depAirport?.code,
+                arrCode = cur.arrAirport?.code,
+                maxSpeedMs = cur.maxSpeedMs,
+                maxAltM = cur.maxAltM,
+                totalDistM = cur.totalDistanceM,
+                elapsedSec = cur.elapsedSeconds,
+                minG = cur.gMin,
+                maxG = cur.gMax,
+                totalPointCount = cur.recordedPointCount
+            )
+            refreshSavedFlights()
+        }
+    }
+
+    fun resetCurrentSession() {
+        flushPendingPoints()
+        synchronized(pendingDbPoints) { pendingDbPoints.clear() }
+        _telemetry.update {
+            it.copy(
+                isRecording = false,
+                activeFlightId = null,
+                maxSpeedMs = 0.0,
+                maxAltM = 0.0,
+                totalDistanceM = 0.0,
+                elapsedSeconds = 0L,
+                recordedPointCount = 0,
+                liveTrail = emptyList(),
+                profileSamples = emptyList(),
+                gMin = 1.0f,
+                gMax = 1.0f,
+                vsiFpm = 0.0,
+                smoothedEtaSpeedMs = 0.0
+            )
+        }
+    }
+
+    fun refreshSavedFlights() {
+        scope.launch {
+            val list = db.getAllFlights()
+            _savedFlights.value = list
+        }
+    }
+
+    fun deleteSavedFlight(flightId: Long) {
+        scope.launch {
+            db.deleteFlight(flightId)
+            refreshSavedFlights()
+        }
+    }
+}

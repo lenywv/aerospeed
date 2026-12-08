@@ -1,0 +1,257 @@
+package com.aerospeed.flight.ui.screens
+
+import android.graphics.Paint
+import android.graphics.Typeface
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.aerospeed.flight.data.Constellation
+import com.aerospeed.flight.data.SatelliteInfo
+import com.aerospeed.flight.data.TelemetryState
+import com.aerospeed.flight.ui.theme.LocalCockpitColors
+import com.aerospeed.flight.ui.theme.monoStyle
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/**
+ * Native Hardware Superpower: Real-time GNSS Skyplot & Signal Strength (C/N0 dB-Hz)
+ * across GPS, Galileo, GLONASS, BeiDou, and NavIC (IRNSS).
+ */
+@Composable
+fun SatellitesScreen(telemetry: TelemetryState) {
+    val colors = LocalCockpitColors.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Summary KPI strip
+        CockpitCard {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                SubMetric("IN FIX", telemetry.satellitesInUse.toString())
+                SubMetric("IN VIEW", telemetry.satellitesInView.toString())
+                SubMetric("ACCURACY", if (telemetry.hasFix) "±${telemetry.gpsAccuracyM.roundToInt()}m" else "---")
+                val constCount = telemetry.satellites.filter { it.usedInFix }.map { it.constellation }.distinct().size
+                SubMetric("SYSTEMS", constCount.toString())
+            }
+        }
+
+        // Polar Skyplot Canvas
+        CockpitCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("GNSS SKYPLOT", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
+                Text("FILLED = USED IN FIX", style = monoStyle(9.sp, FontWeight.Bold, colors.accent))
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Canvas(modifier = Modifier.size(240.dp)) {
+                    val cx = size.width / 2f
+                    val cy = size.height / 2f
+                    val r = size.minDimension / 2f - 14.dp.toPx()
+
+                    drawCircle(color = colors.bg, radius = r, center = Offset(cx, cy))
+                    // 0°, 30°, 60° elevation rings
+                    listOf(1f, 0.667f, 0.333f).forEach { frac ->
+                        drawCircle(
+                            color = colors.border,
+                            radius = r * frac,
+                            center = Offset(cx, cy),
+                            style = Stroke(width = 1.dp.toPx())
+                        )
+                    }
+                    // Crosshairs
+                    drawLine(colors.border.copy(alpha = 0.7f), Offset(cx, cy - r), Offset(cx, cy + r), 1f)
+                    drawLine(colors.border.copy(alpha = 0.7f), Offset(cx - r, cy), Offset(cx + r, cy), 1f)
+
+                    val lblPaint = Paint().apply {
+                        isAntiAlias = true
+                        textAlign = Paint.Align.CENTER
+                        textSize = 10.dp.toPx()
+                        typeface = Typeface.MONOSPACE
+                        isFakeBoldText = true
+                        color = colors.textMuted.toArgb()
+                    }
+                    drawContext.canvas.nativeCanvas.drawText("N", cx, cy - r - 4.dp.toPx(), lblPaint)
+                    drawContext.canvas.nativeCanvas.drawText("S", cx, cy + r + 11.dp.toPx(), lblPaint)
+                    drawContext.canvas.nativeCanvas.drawText("E", cx + r + 8.dp.toPx(), cy + 3.dp.toPx(), lblPaint)
+                    drawContext.canvas.nativeCanvas.drawText("W", cx - r - 8.dp.toPx(), cy + 3.dp.toPx(), lblPaint)
+
+                    val satPaint = Paint().apply {
+                        isAntiAlias = true
+                        textAlign = Paint.Align.CENTER
+                        textSize = 8.dp.toPx()
+                        typeface = Typeface.MONOSPACE
+                        isFakeBoldText = true
+                    }
+
+                    for (sat in telemetry.satellites) {
+                        val elevNorm = (90f - sat.elevationDeg.coerceIn(0f, 90f)) / 90f
+                        val rad = Math.toRadians(sat.azimuthDeg - 90.0)
+                        val sx = cx + (r * elevNorm * cos(rad)).toFloat()
+                        val sy = cy + (r * elevNorm * sin(rad)).toFloat()
+                        val c = constellationColor(sat.constellation)
+
+                        if (sat.usedInFix) {
+                            drawCircle(color = c, radius = 7.dp.toPx(), center = Offset(sx, sy))
+                            satPaint.color = Color.Black.toArgb()
+                        } else {
+                            drawCircle(color = colors.bg, radius = 6.dp.toPx(), center = Offset(sx, sy))
+                            drawCircle(color = c, radius = 6.dp.toPx(), center = Offset(sx, sy), style = Stroke(1.5.dp.toPx()))
+                            satPaint.color = c.toArgb()
+                        }
+                        drawContext.canvas.nativeCanvas.drawText(
+                            sat.svid.toString(),
+                            sx,
+                            sy + 3.dp.toPx(),
+                            satPaint
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            // Constellation Legend
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                listOf(
+                    Constellation.GPS,
+                    Constellation.GALILEO,
+                    Constellation.GLONASS,
+                    Constellation.BEIDOU,
+                    Constellation.NAVIC
+                ).forEach { c ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(constellationColor(c)))
+                        Text(c.shortCode, style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
+                    }
+                }
+            }
+        }
+
+        // Window-Seat Cold-Start Coach
+        if (!telemetry.hasFix && !telemetry.isSimulating) {
+            val waitSec = ((System.currentTimeMillis() - telemetry.searchStartEpochMs) / 1000L).coerceAtLeast(0L)
+            CockpitCard {
+                Text("IN-FLIGHT GPS ACQUISITION COACH", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber))
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    "Hold your phone flat against the window glass (away from the fuselage wall). Without cellular A-GPS in Airplane Mode, a cold lock can take 60–180 seconds. Watch the C/N0 bars below climb above 25 dB-Hz as satellites lock.",
+                    fontSize = 12.sp,
+                    color = colors.textMuted
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Searching: ${waitSec}s elapsed", style = monoStyle(11.sp, FontWeight.Bold, colors.accent))
+            }
+        }
+
+        // C/N0 Signal Bars
+        CockpitCard {
+            Text(
+                "SIGNAL STRENGTH (C/N0 dB-Hz)",
+                style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                letterSpacing = 1.sp
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (telemetry.satellites.isEmpty()) {
+                Text(
+                    "No GNSS satellites reported yet. Move near a window or run Demo Simulator from Cockpit.",
+                    fontSize = 12.sp,
+                    color = colors.textMuted
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    telemetry.satellites.take(18).forEach { sat ->
+                        SatelliteSignalRow(sat)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SatelliteSignalRow(sat: SatelliteInfo) {
+    val colors = LocalCockpitColors.current
+    val c = constellationColor(sat.constellation)
+    val frac = (sat.cn0DbHz / 50f).coerceIn(0f, 1f)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "${sat.constellation.shortCode}-${sat.svid.toString().padStart(2, '0')}",
+            style = monoStyle(11.sp, FontWeight.Bold, if (sat.usedInFix) c else colors.textMuted),
+            modifier = Modifier.width(60.dp)
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(10.dp)
+                .clip(RoundedCornerShape(5.dp))
+                .background(colors.bg)
+                .border(1.dp, colors.border, RoundedCornerShape(5.dp))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(frac)
+                    .background(if (sat.usedInFix) c else c.copy(alpha = 0.35f))
+            )
+        }
+        Text(
+            text = "${sat.cn0DbHz.roundToInt()} dB",
+            style = monoStyle(11.sp, FontWeight.Bold, colors.textPrimary),
+            modifier = Modifier.width(44.dp)
+        )
+        Text(
+            text = if (sat.usedInFix) "FIX" else "TRK",
+            style = monoStyle(9.sp, FontWeight.ExtraBold, if (sat.usedInFix) colors.green else colors.textMuted),
+            modifier = Modifier.width(26.dp)
+        )
+    }
+}
+
+private fun constellationColor(c: Constellation): Color = when (c) {
+    Constellation.GPS -> Color(0xFF00E5FF)
+    Constellation.GALILEO -> Color(0xFFB388FF)
+    Constellation.GLONASS -> Color(0xFFFFB700)
+    Constellation.BEIDOU -> Color(0xFF00E676)
+    Constellation.NAVIC -> Color(0xFFFF6D00)
+    Constellation.QZSS -> Color(0xFFFF4081)
+    else -> Color(0xFF90A4AE)
+}

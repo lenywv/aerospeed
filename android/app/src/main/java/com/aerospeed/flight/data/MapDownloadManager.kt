@@ -1,0 +1,391 @@
+package com.aerospeed.flight.data
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.*
+
+/**
+ * Handles on-demand offline map downloads so the APK stays tiny:
+ * 1. HD World Vector Pack (Natural Earth 50m coastlines, country borders, lakes, ~1,200 cities)
+ *    downloaded once on Wi-Fi and compacted into filesDir/maps/.
+ * 2. Route Corridor & Regional Offline Tile Packs (Carto Dark / Esri Satellite)
+ *    saved into filesDir/tiles/ with dense corridor sampling (no Z7-Z10 gaps!).
+ */
+class MapDownloadManager(
+    private val context: Context,
+    private val assets: AssetRepository
+) {
+    private val mapsDir: File = File(context.filesDir, "maps").apply { mkdirs() }
+    private val tilesDir: File = File(context.filesDir, "tiles").apply { mkdirs() }
+
+    private val cancelFlag = AtomicBoolean(false)
+
+    private val _status = MutableStateFlow(MapPackStatus())
+    val status: StateFlow<MapPackStatus> = _status.asStateFlow()
+
+    // Fast in-memory LRU cache for offline tile Bitmaps (zero network calls during rendering!)
+    private val tileMemCache = object : LruCache<String, Bitmap>(96) {}
+
+    companion object {
+        private const val NE_BASE = "https://raw.githubusercontent.com/martynafford/natural-earth-geojson/master/50m"
+        private const val URL_LAND_50M = "$NE_BASE/physical/ne_50m_land.json"
+        private const val URL_BORDERS_50M = "$NE_BASE/cultural/ne_50m_admin_0_boundary_lines_land.json"
+        private const val URL_LAKES_50M = "$NE_BASE/physical/ne_50m_lakes.json"
+        private const val URL_CITIES_50M = "$NE_BASE/cultural/ne_50m_populated_places_simple.json"
+    }
+
+    fun refreshStatus() {
+        val hdBytes = assets.hdPackSizeBytes()
+        var tileCount = 0
+        var tileBytes = 0L
+        tilesDir.walkTopDown().forEach { f ->
+            if (f.isFile) {
+                tileCount++
+                tileBytes += f.length()
+            }
+        }
+        _status.update {
+            it.copy(
+                hasHdVectorPack = assets.hasHdPack,
+                hdVectorSizeMb = hdBytes / (1024f * 1024f),
+                cachedTileCount = tileCount,
+                cachedTileSizeMb = tileBytes / (1024f * 1024f)
+            )
+        }
+    }
+
+    fun cancelDownloads() {
+        cancelFlag.set(true)
+    }
+
+    /** Downloads Natural Earth 50m GeoJSON and compacts it into lean local JSON arrays */
+    suspend fun downloadHdWorldVectorPack() = withContext(Dispatchers.IO) {
+        cancelFlag.set(false)
+        _status.update {
+            it.copy(
+                isDownloading = true,
+                downloadLabel = "Downloading HD 50m coastlines...",
+                downloadProgress = 0.05f,
+                lastMessage = ""
+            )
+        }
+
+        try {
+            // 1. Land 50m
+            val landRaw = fetchText(URL_LAND_50M)
+            if (cancelFlag.get()) return@withContext finishCancelled()
+            _status.update { it.copy(downloadLabel = "Compacting coastlines...", downloadProgress = 0.25f) }
+            val landRings = extractGeoJsonCoords(landRaw, isLineOnly = false, minPoints = 4)
+            File(mapsDir, "hd_land_50m.json").writeText(landRings.toString())
+
+            // 2. Country Borders 50m
+            _status.update { it.copy(downloadLabel = "Downloading country borders...", downloadProgress = 0.45f) }
+            val bordersRaw = fetchText(URL_BORDERS_50M)
+            if (cancelFlag.get()) return@withContext finishCancelled()
+            val borderLines = extractGeoJsonCoords(bordersRaw, isLineOnly = true, minPoints = 2)
+            File(mapsDir, "hd_borders_50m.json").writeText(borderLines.toString())
+
+            // 3. Lakes 50m
+            _status.update { it.copy(downloadLabel = "Downloading lakes & inland seas...", downloadProgress = 0.65f) }
+            val lakesRaw = fetchText(URL_LAKES_50M)
+            if (cancelFlag.get()) return@withContext finishCancelled()
+            val lakeRings = extractGeoJsonCoords(lakesRaw, isLineOnly = false, minPoints = 4)
+            File(mapsDir, "hd_lakes_50m.json").writeText(lakeRings.toString())
+
+            // 4. World Cities 50m
+            _status.update { it.copy(downloadLabel = "Downloading 1,200+ world cities...", downloadProgress = 0.82f) }
+            val citiesRaw = fetchText(URL_CITIES_50M)
+            if (cancelFlag.get()) return@withContext finishCancelled()
+            val citiesArr = extractCities(citiesRaw)
+            File(mapsDir, "hd_cities_50m.json").writeText(citiesArr.toString())
+
+            assets.reloadHdMapPack()
+            _status.update {
+                it.copy(
+                    isDownloading = false,
+                    downloadProgress = 1f,
+                    downloadLabel = "",
+                    lastMessage = "HD 50m World Vector Pack ready offline!"
+                )
+            }
+            refreshStatus()
+        } catch (e: Exception) {
+            _status.update {
+                it.copy(
+                    isDownloading = false,
+                    downloadProgress = 0f,
+                    downloadLabel = "",
+                    lastMessage = "Download failed: ${e.message ?: "Check Wi-Fi"}"
+                )
+            }
+        }
+    }
+
+    suspend fun clearHdVectorPack() = withContext(Dispatchers.IO) {
+        mapsDir.listFiles()?.forEach { it.delete() }
+        assets.reloadHdMapPack()
+        _status.update { it.copy(lastMessage = "Cleared HD vector pack (using lightweight 110m base).") }
+        refreshStatus()
+    }
+
+    /**
+     * Downloads a continuous, gap-free offline tile corridor along the planned Great Circle route.
+     * Samples the route densely enough for every zoom level so Z7-Z9 never have blank gaps!
+     */
+    suspend fun downloadRouteCorridorTiles(
+        dep: Airport,
+        arr: Airport,
+        layer: MapLayerMode,
+        minZoom: Int = 3,
+        maxZoom: Int = 7
+    ) = withContext(Dispatchers.IO) {
+        val tileLayerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
+        val totalDistKm = AviationMath.haversineMeters(dep.lat, dep.lon, arr.lat, arr.lon) / 1000.0
+
+        val tileCoords = LinkedHashSet<Triple<Int, Int, Int>>()
+        for (z in minZoom..maxZoom) {
+            val n = 1 shl z
+            val tileWidthKm = 40075.0 / n
+            val steps = max(32, ceil(totalDistKm / (tileWidthKm * 0.45)).toInt()).coerceAtMost(600)
+            val arc = AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, steps)
+            val radius = if (z <= 5) 1 else 0
+            for ((lat, lon) in arc) {
+                val cx = lonToTileX(lon, z)
+                val cy = latToTileY(lat, z)
+                for (dx in -radius..radius) {
+                    for (dy in -radius..radius) {
+                        val tx = ((cx + dx) % n + n) % n
+                        val ty = (cy + dy).coerceIn(0, n - 1)
+                        tileCoords.add(Triple(z, tx, ty))
+                    }
+                }
+            }
+        }
+
+        // Cap at 650 tiles per click to be fast and polite to free tile servers
+        val limited = tileCoords.take(650)
+        downloadTiles(tileLayerKey, limited, "${dep.code}→${arr.code}")
+    }
+
+    private suspend fun downloadTiles(
+        layerKey: String,
+        tiles: List<Triple<Int, Int, Int>>,
+        label: String
+    ) {
+        cancelFlag.set(false)
+        _status.update {
+            it.copy(
+                isDownloading = true,
+                downloadLabel = "Caching $label (${tiles.size} tiles)...",
+                downloadProgress = 0f,
+                lastMessage = ""
+            )
+        }
+
+        var done = 0
+        var ok = 0
+        val total = tiles.size.coerceAtLeast(1)
+
+        for ((z, x, y) in tiles) {
+            if (cancelFlag.get() || !currentCoroutineContext().isActive) {
+                finishCancelled()
+                return
+            }
+            val file = tileFile(layerKey, z, x, y)
+            if (file.exists() && file.length() > 100) {
+                ok++
+            } else {
+                try {
+                    val urlStr = if (layerKey == "sat") {
+                        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
+                    } else {
+                        "https://a.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
+                    }
+                    val bytes = fetchBytes(urlStr)
+                    if (bytes != null && bytes.size > 100) {
+                        file.parentFile?.mkdirs()
+                        file.writeBytes(bytes)
+                        ok++
+                    }
+                } catch (_: Exception) {
+                    // Skip failed tile gracefully
+                }
+                delay(35)
+            }
+            done++
+            if (done % 4 == 0 || done == total) {
+                _status.update {
+                    it.copy(
+                        downloadProgress = done.toFloat() / total,
+                        downloadLabel = "Caching $label ($done/$total)..."
+                    )
+                }
+            }
+        }
+
+        _status.update {
+            it.copy(
+                isDownloading = false,
+                downloadProgress = 1f,
+                downloadLabel = "",
+                lastMessage = "Cached $ok/$total offline tiles for $label!"
+            )
+        }
+        refreshStatus()
+    }
+
+    suspend fun clearTileCache() = withContext(Dispatchers.IO) {
+        tilesDir.deleteRecursively()
+        tilesDir.mkdirs()
+        tileMemCache.evictAll()
+        _status.update { it.copy(lastMessage = "Cleared cached map tiles.") }
+        refreshStatus()
+    }
+
+    fun getCachedTileBitmap(layer: MapLayerMode, z: Int, x: Int, y: Int): Bitmap? {
+        val layerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
+        val memKey = "$layerKey/$z/$x/$y"
+        tileMemCache.get(memKey)?.let { return it }
+
+        val file = tileFile(layerKey, z, x, y)
+        if (!file.exists()) return null
+        val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+        tileMemCache.put(memKey, bmp)
+        return bmp
+    }
+
+    private fun tileFile(layerKey: String, z: Int, x: Int, y: Int): File {
+        return File(tilesDir, "$layerKey/$z/$x/$y.png")
+    }
+
+    private fun finishCancelled() {
+        _status.update {
+            it.copy(
+                isDownloading = false,
+                downloadProgress = 0f,
+                downloadLabel = "",
+                lastMessage = "Download cancelled."
+            )
+        }
+        refreshStatus()
+    }
+
+    private fun fetchText(urlStr: String): String {
+        val bytes = fetchBytes(urlStr) ?: throw IllegalStateException("Empty response")
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun fetchBytes(urlStr: String): ByteArray? {
+        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15_000
+        conn.readTimeout = 25_000
+        conn.setRequestProperty("User-Agent", "AeroSpeed-Android/3.0")
+        return try {
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.use { it.readBytes() }
+            } else {
+                null
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** Compacts GeoJSON Polygon/MultiPolygon/LineString/MultiLineString into flat quantized coordinate arrays */
+    private fun extractGeoJsonCoords(raw: String, isLineOnly: Boolean, minPoints: Int): JSONArray {
+        val root = JSONObject(raw)
+        val features = root.getJSONArray("features")
+        val out = JSONArray()
+
+        fun packRing(ring: JSONArray) {
+            if (ring.length() < minPoints) return
+            val flat = JSONArray()
+            var lastLon = 999.0
+            var lastLat = 999.0
+            for (k in 0 until ring.length()) {
+                val pt = ring.getJSONArray(k)
+                val lon = (pt.getDouble(0) * 100.0).roundToInt() / 100.0
+                val lat = (pt.getDouble(1) * 100.0).roundToInt() / 100.0
+                if (k == 0 || k == ring.length() - 1 || abs(lon - lastLon) >= 0.04 || abs(lat - lastLat) >= 0.04) {
+                    flat.put(lon)
+                    flat.put(lat)
+                    lastLon = lon
+                    lastLat = lat
+                }
+            }
+            if (flat.length() >= minPoints * 2) out.put(flat)
+        }
+
+        for (i in 0 until features.length()) {
+            val geom = features.getJSONObject(i).optJSONObject("geometry") ?: continue
+            val type = geom.optString("type")
+            val coords = geom.optJSONArray("coordinates") ?: continue
+            when (type) {
+                "Polygon" -> if (!isLineOnly && coords.length() > 0) packRing(coords.getJSONArray(0))
+                "MultiPolygon" -> if (!isLineOnly) {
+                    for (p in 0 until coords.length()) {
+                        val poly = coords.getJSONArray(p)
+                        if (poly.length() > 0) packRing(poly.getJSONArray(0))
+                    }
+                }
+                "LineString" -> packRing(coords)
+                "MultiLineString" -> {
+                    for (l in 0 until coords.length()) packRing(coords.getJSONArray(l))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun extractCities(raw: String): JSONArray {
+        val root = JSONObject(raw)
+        val features = root.getJSONArray("features")
+        val out = JSONArray()
+        for (i in 0 until features.length()) {
+            val f = features.getJSONObject(i)
+            val props = f.optJSONObject("properties") ?: continue
+            val geom = f.optJSONObject("geometry") ?: continue
+            val coords = geom.optJSONArray("coordinates") ?: continue
+            val name = props.optString("name", "").ifBlank { props.optString("NAME", "") }
+            if (name.isBlank()) continue
+            val country = props.optString("adm0name", "").ifBlank { props.optString("ADM0NAME", "") }
+            val rank = props.optInt("scalerank", props.optInt("SCALERANK", 5))
+            val obj = JSONObject()
+            obj.put("n", name)
+            obj.put("co", country)
+            obj.put("lon", (coords.getDouble(0) * 1000.0).roundToInt() / 1000.0)
+            obj.put("lat", (coords.getDouble(1) * 1000.0).roundToInt() / 1000.0)
+            obj.put("r", rank)
+            out.put(obj)
+        }
+        return out
+    }
+
+    fun lonToTileX(lon: Double, zoom: Int): Int {
+        val n = 1 shl zoom
+        return floor(((lon + 180.0) / 360.0) * n).toInt().coerceIn(0, n - 1)
+    }
+
+    fun latToTileY(lat: Double, zoom: Int): Int {
+        val n = 1 shl zoom
+        val y = floor(AviationMath.latToMercatorY(lat) * n).toInt()
+        return y.coerceIn(0, n - 1)
+    }
+}

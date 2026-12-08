@@ -11,3 +11,13 @@ __pycache__/
 .env
 *.pem
 *.key
+
+# Android Studio / Gradle local build artifacts
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/captures/
+*.hprof
+*.jks
+*.keystore

@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import androidx.core.content.FileProvider
+import com.aerospeed.flight.BuildConfig
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -315,7 +316,7 @@ class FlightDatabase(private val context: Context) :
 
             val sb = StringBuilder(pts.size * 260 + 512)
             sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-            sb.append("<gpx version=\"1.1\" creator=\"AeroSpeed Android v3.0\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+            sb.append("<gpx version=\"1.1\" creator=\"AeroSpeed Android v${BuildConfig.VERSION_NAME}\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
             sb.append("  <metadata>\n")
             sb.append("    <name>$safeLabel - AeroSpeed</name>\n")
             sb.append("    <time>${iso.format(Date(flight.startTimeMs))}</time>\n")

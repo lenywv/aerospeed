@@ -1,4 +1,4 @@
-# AeroSpeed v3.0 — Offline In-Flight GPS Telemetry (Android)
+# AeroSpeed v0.3.0 — Offline In-Flight GPS Telemetry (Android)
 
 **AeroSpeed** is a native Kotlin / Jetpack Compose Android app built for airline passengers to track real-time ground speed, altitude, vertical speed, heading, route progress, ETA, and GNSS status while in **Airplane Mode** with no Wi-Fi or cellular connection.
 

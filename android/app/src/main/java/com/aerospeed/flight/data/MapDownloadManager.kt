@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import com.aerospeed.flight.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -332,7 +333,7 @@ class MapDownloadManager(
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 25_000
-        conn.setRequestProperty("User-Agent", "AeroSpeed-Android/3.0")
+        conn.setRequestProperty("User-Agent", "AeroSpeed-Android/${BuildConfig.VERSION_NAME}")
         return try {
             if (conn.responseCode in 200..299) {
                 conn.inputStream.use { it.readBytes() }

@@ -1,5 +1,6 @@
 package com.aerospeed.flight
 
+import com.aerospeed.flight.BuildConfig
 import com.aerospeed.flight.data.FlightDatabase
 import com.aerospeed.flight.data.FlightRecord
 import com.aerospeed.flight.data.TrackPoint
@@ -55,6 +56,7 @@ class GpxExportTest {
 
         val xml = FlightDatabase.buildGpxXml(flight, listOf(fullPoint, legacyPoint))
 
+        assertTrue(xml.contains("creator=\"AeroSpeed Android v${BuildConfig.VERSION_NAME}\""))
         assertTrue(xml.contains("<h_acc>6.4</h_acc>"))
         assertTrue(xml.contains("<v_acc>9.2</v_acc>"))
         assertTrue(xml.contains("<sats>12/18</sats>"))

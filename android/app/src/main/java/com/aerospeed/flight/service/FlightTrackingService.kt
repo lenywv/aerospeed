@@ -855,6 +855,15 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             DiagnosticsLogger.log("FLIGHT", "Auto-started recording (>75 kts) flightId=$id spd=${speedKts.roundToInt()}kts")
         }
 
+        val altSource: String? = when {
+            !hasAltitude -> null
+            isSim -> "SIM"
+            !hasNewAlt -> "HELD"
+            nativeMslAltM != null && nativeMslAltM.isFinite() -> "MSL_NATIVE"
+            else -> "WGS84_EGM96"
+        }
+        val satSnapshot = TelemetryStore.telemetry.value
+
         val trackPoint = TrackPoint(
             lat = lat,
             lon = lon,
@@ -863,7 +872,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             speedMs = smoothedSpeed,
             headingDeg = finalTrack ?: 0.0,
             pressureHpa = lastPressureHpa,
-            timestampMs = epochMs
+            timestampMs = epochMs,
+            hAccM = accuracyM.takeIf { it.isFinite() && it >= 0f },
+            vAccM = verticalAccuracyM?.takeIf { it.isFinite() && it >= 0f },
+            satsUsed = satSnapshot.satellitesInUse,
+            satsInView = satSnapshot.satellitesInView,
+            flightPhase = phase.name,
+            altSource = altSource
         )
 
         val newTrail = (cur.liveTrail + trackPoint).takeLast(900)

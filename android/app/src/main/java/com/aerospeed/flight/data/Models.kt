@@ -94,7 +94,13 @@ data class TrackPoint(
     val speedMs: Double,
     val headingDeg: Double,
     val pressureHpa: Float?,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val hAccM: Float? = null,
+    val vAccM: Float? = null,
+    val satsUsed: Int? = null,
+    val satsInView: Int? = null,
+    val flightPhase: String? = null,
+    val altSource: String? = null
 )
 
 data class ProfileSample(

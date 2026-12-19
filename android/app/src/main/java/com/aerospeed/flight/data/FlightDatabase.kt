@@ -2,6 +2,7 @@ package com.aerospeed.flight.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
@@ -18,7 +19,7 @@ import java.util.TimeZone
  * and exports standard GPX 1.1 files via Android FileProvider.
  */
 class FlightDatabase(private val context: Context) :
-    SQLiteOpenHelper(context, "aerospeed_flights.db", null, 1) {
+    SQLiteOpenHelper(context, "aerospeed_flights.db", null, DB_VERSION) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -52,14 +53,34 @@ class FlightDatabase(private val context: Context) :
                 speed_ms REAL NOT NULL,
                 heading_deg REAL NOT NULL,
                 pressure_hpa REAL,
-                timestamp_ms INTEGER NOT NULL
+                timestamp_ms INTEGER NOT NULL,
+                h_acc_m REAL,
+                v_acc_m REAL,
+                sats_used INTEGER,
+                sats_view INTEGER,
+                flight_phase TEXT,
+                alt_source TEXT
             )
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX idx_track_flight ON track_points(flight_id)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            val alterStatements = listOf(
+                "ALTER TABLE track_points ADD COLUMN h_acc_m REAL",
+                "ALTER TABLE track_points ADD COLUMN v_acc_m REAL",
+                "ALTER TABLE track_points ADD COLUMN sats_used INTEGER",
+                "ALTER TABLE track_points ADD COLUMN sats_view INTEGER",
+                "ALTER TABLE track_points ADD COLUMN flight_phase TEXT",
+                "ALTER TABLE track_points ADD COLUMN alt_source TEXT"
+            )
+            for (sql in alterStatements) {
+                runCatching { db.execSQL(sql) }
+            }
+        }
+    }
 
     fun createFlight(depCode: String?, arrCode: String?, isSimulated: Boolean): Long {
         val now = System.currentTimeMillis()
@@ -107,6 +128,12 @@ class FlightDatabase(private val context: Context) :
                     put("heading_deg", pt.headingDeg)
                     if (pt.pressureHpa != null) put("pressure_hpa", pt.pressureHpa) else putNull("pressure_hpa")
                     put("timestamp_ms", pt.timestampMs)
+                    if (pt.hAccM != null) put("h_acc_m", pt.hAccM) else putNull("h_acc_m")
+                    if (pt.vAccM != null) put("v_acc_m", pt.vAccM) else putNull("v_acc_m")
+                    if (pt.satsUsed != null) put("sats_used", pt.satsUsed) else putNull("sats_used")
+                    if (pt.satsInView != null) put("sats_view", pt.satsInView) else putNull("sats_view")
+                    if (pt.flightPhase != null) put("flight_phase", pt.flightPhase) else putNull("flight_phase")
+                    if (pt.altSource != null) put("alt_source", pt.altSource) else putNull("alt_source")
                 }
                 db.insert("track_points", null, pcv)
             }
@@ -182,25 +209,31 @@ class FlightDatabase(private val context: Context) :
         isSimulated = c.getInt(12) == 1
     )
 
+    private fun readTrackPoint(c: Cursor): TrackPoint = TrackPoint(
+        lat = c.getDouble(0),
+        lon = c.getDouble(1),
+        mslAltM = c.getDouble(2),
+        wgsAltM = c.getDouble(3),
+        speedMs = c.getDouble(4),
+        headingDeg = c.getDouble(5),
+        pressureHpa = if (c.isNull(6)) null else c.getFloat(6),
+        timestampMs = c.getLong(7),
+        hAccM = if (c.isNull(8)) null else c.getFloat(8),
+        vAccM = if (c.isNull(9)) null else c.getFloat(9),
+        satsUsed = if (c.isNull(10)) null else c.getInt(10),
+        satsInView = if (c.isNull(11)) null else c.getInt(11),
+        flightPhase = if (c.isNull(12)) null else c.getString(12),
+        altSource = if (c.isNull(13)) null else c.getString(13)
+    )
+
     fun getRecentTrackPoints(flightId: Long, limit: Int = 900): List<TrackPoint> {
         val out = mutableListOf<TrackPoint>()
         readableDatabase.rawQuery(
-            "SELECT lat, lon, msl_alt_m, wgs_alt_m, speed_ms, heading_deg, pressure_hpa, timestamp_ms FROM track_points WHERE flight_id = ? ORDER BY id DESC LIMIT ?",
+            "SELECT $TRACK_POINT_COLUMNS FROM track_points WHERE flight_id = ? ORDER BY id DESC LIMIT ?",
             arrayOf(flightId.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(
-                    TrackPoint(
-                        lat = c.getDouble(0),
-                        lon = c.getDouble(1),
-                        mslAltM = c.getDouble(2),
-                        wgsAltM = c.getDouble(3),
-                        speedMs = c.getDouble(4),
-                        headingDeg = c.getDouble(5),
-                        pressureHpa = if (c.isNull(6)) null else c.getFloat(6),
-                        timestampMs = c.getLong(7)
-                    )
-                )
+                out.add(readTrackPoint(c))
             }
         }
         out.reverse()
@@ -210,22 +243,11 @@ class FlightDatabase(private val context: Context) :
     fun getTrackPoints(flightId: Long): List<TrackPoint> {
         val out = mutableListOf<TrackPoint>()
         readableDatabase.rawQuery(
-            "SELECT lat, lon, msl_alt_m, wgs_alt_m, speed_ms, heading_deg, pressure_hpa, timestamp_ms FROM track_points WHERE flight_id = ? ORDER BY id ASC",
+            "SELECT $TRACK_POINT_COLUMNS FROM track_points WHERE flight_id = ? ORDER BY id ASC",
             arrayOf(flightId.toString())
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(
-                    TrackPoint(
-                        lat = c.getDouble(0),
-                        lon = c.getDouble(1),
-                        mslAltM = c.getDouble(2),
-                        wgsAltM = c.getDouble(3),
-                        speedMs = c.getDouble(4),
-                        headingDeg = c.getDouble(5),
-                        pressureHpa = if (c.isNull(6)) null else c.getFloat(6),
-                        timestampMs = c.getLong(7)
-                    )
-                )
+                out.add(readTrackPoint(c))
             }
         }
         return out
@@ -247,48 +269,96 @@ class FlightDatabase(private val context: Context) :
         val pts = overridePoints ?: getTrackPoints(flight.id)
         if (pts.isEmpty()) return null
 
-        val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }
-        val routeLabel = if (!flight.depCode.isNullOrBlank() && !flight.arrCode.isNullOrBlank()) {
-            "${flight.depCode}_to_${flight.arrCode}"
-        } else {
-            "Flight_${flight.id}"
-        }
-
-        val sb = StringBuilder(pts.size * 180 + 512)
-        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-        sb.append("<gpx version=\"1.1\" creator=\"AeroSpeed Android v3.0\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
-        sb.append("  <metadata>\n")
-        sb.append("    <name>$routeLabel - AeroSpeed</name>\n")
-        sb.append("    <time>${iso.format(Date(flight.startTimeMs))}</time>\n")
-        sb.append("  </metadata>\n")
-        sb.append("  <trk>\n")
-        sb.append("    <name>$routeLabel</name>\n")
-        sb.append("    <trkseg>\n")
-        for (pt in pts) {
-            sb.append(
-                String.format(
-                    Locale.US,
-                    "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><ele>%.1f</ele><time>%s</time>" +
-                        "<extensions><speed>%.2f</speed><course>%.1f</course>%s</extensions></trkpt>\n",
-                    pt.lat,
-                    pt.lon,
-                    pt.mslAltM,
-                    iso.format(Date(pt.timestampMs)),
-                    pt.speedMs,
-                    pt.headingDeg,
-                    if (pt.pressureHpa != null) String.format(Locale.US, "<cabin_hpa>%.1f</cabin_hpa>", pt.pressureHpa) else ""
-                )
-            )
-        }
-        sb.append("    </trkseg>\n  </trk>\n</gpx>\n")
+        val routeLabel = routeLabelFor(flight)
+        val gpxXml = buildGpxXml(flight, pts)
 
         val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val fileName = "AeroSpeed_${routeLabel}_${flight.startTimeMs / 1000}.gpx"
         val outFile = File(exportsDir, fileName)
-        outFile.writeText(sb.toString())
+        outFile.writeText(gpxXml)
 
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+    }
+
+    companion object {
+        const val DB_VERSION = 2
+
+        private const val TRACK_POINT_COLUMNS =
+            "lat, lon, msl_alt_m, wgs_alt_m, speed_ms, heading_deg, pressure_hpa, timestamp_ms, " +
+                "h_acc_m, v_acc_m, sats_used, sats_view, flight_phase, alt_source"
+
+        private fun routeLabelFor(flight: FlightRecord): String =
+            if (!flight.depCode.isNullOrBlank() && !flight.arrCode.isNullOrBlank()) {
+                "${flight.depCode}_to_${flight.arrCode}"
+            } else {
+                "Flight_${flight.id}"
+            }
+
+        private fun escapeXml(raw: String): String = buildString(raw.length) {
+            for (ch in raw) {
+                when (ch) {
+                    '&' -> append("&amp;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&apos;")
+                    else -> append(ch)
+                }
+            }
+        }
+
+        fun buildGpxXml(flight: FlightRecord, pts: List<TrackPoint>): String {
+            val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val safeLabel = escapeXml(routeLabelFor(flight))
+
+            val sb = StringBuilder(pts.size * 260 + 512)
+            sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            sb.append("<gpx version=\"1.1\" creator=\"AeroSpeed Android v3.0\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+            sb.append("  <metadata>\n")
+            sb.append("    <name>$safeLabel - AeroSpeed</name>\n")
+            sb.append("    <time>${iso.format(Date(flight.startTimeMs))}</time>\n")
+            sb.append("  </metadata>\n")
+            sb.append("  <trk>\n")
+            sb.append("    <name>$safeLabel</name>\n")
+            sb.append("    <trkseg>\n")
+            for (pt in pts) {
+                val ext = buildString(128) {
+                    append(String.format(Locale.US, "<speed>%.2f</speed><course>%.1f</course>", pt.speedMs, pt.headingDeg))
+                    if (pt.pressureHpa != null) {
+                        append(String.format(Locale.US, "<cabin_hpa>%.1f</cabin_hpa>", pt.pressureHpa))
+                    }
+                    if (pt.hAccM != null) {
+                        append(String.format(Locale.US, "<h_acc>%.1f</h_acc>", pt.hAccM))
+                    }
+                    if (pt.vAccM != null) {
+                        append(String.format(Locale.US, "<v_acc>%.1f</v_acc>", pt.vAccM))
+                    }
+                    if (pt.satsUsed != null && pt.satsInView != null) {
+                        append(String.format(Locale.US, "<sats>%d/%d</sats>", pt.satsUsed, pt.satsInView))
+                    }
+                    if (!pt.flightPhase.isNullOrBlank()) {
+                        append("<phase>").append(escapeXml(pt.flightPhase)).append("</phase>")
+                    }
+                    if (!pt.altSource.isNullOrBlank()) {
+                        append("<alt_src>").append(escapeXml(pt.altSource)).append("</alt_src>")
+                    }
+                }
+                sb.append(
+                    String.format(
+                        Locale.US,
+                        "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><ele>%.1f</ele><time>%s</time><extensions>%s</extensions></trkpt>\n",
+                        pt.lat,
+                        pt.lon,
+                        pt.mslAltM,
+                        iso.format(Date(pt.timestampMs)),
+                        ext
+                    )
+                )
+            }
+            sb.append("    </trkseg>\n  </trk>\n</gpx>\n")
+            return sb.toString()
+        }
     }
 }

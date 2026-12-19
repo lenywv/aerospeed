@@ -1,5 +1,6 @@
 package com.aerospeed.flight.ui.screens
 
+import android.content.ClipData
 import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -23,6 +24,7 @@ import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.AviationMath
 import com.aerospeed.flight.data.FlightRecord
 import com.aerospeed.flight.data.TelemetryState
+import com.aerospeed.flight.service.DiagnosticsLogger
 import com.aerospeed.flight.service.FlightTrackingService
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
@@ -44,8 +46,34 @@ fun FlightsScreen(telemetry: TelemetryState) {
 
     var confirmReset by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<FlightRecord?>(null) }
+    var debugLogBytes by remember { mutableStateOf(DiagnosticsLogger.getLogSizeBytes()) }
 
     val dateFmt = remember { SimpleDateFormat("dd MMM yyyy • HH:mm", Locale.getDefault()) }
+
+    fun shareDebugLog() {
+        scope.launch {
+            val uri = withContext(Dispatchers.IO) {
+                runCatching { DiagnosticsLogger.exportLogSnapshotUri(context) }.getOrNull()
+            }
+            debugLogBytes = DiagnosticsLogger.getLogSizeBytes()
+            if (uri == null) {
+                Toast.makeText(context, "Unable to export debug log.", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "AeroSpeed Debug Log")
+                clipData = ClipData.newRawUri("AeroSpeed Debug Log", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching {
+                context.startActivity(Intent.createChooser(intent, "Share Debug Log (.txt)"))
+            }.onFailure {
+                Toast.makeText(context, "Unable to open share sheet.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     fun shareFlightGpx(record: FlightRecord) {
         scope.launch {
@@ -159,6 +187,38 @@ fun FlightsScreen(telemetry: TelemetryState) {
                     checked = telemetry.batterySaverDim,
                     onToggle = { TelemetryStore.toggleBatterySaverDim() }
                 )
+            }
+        }
+
+        // Diagnostics & Crash Log Export
+        item {
+            CockpitCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("DIAGNOSTICS & CRASH LOG", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
+                    Text(
+                        text = "${(debugLogBytes / 1024L).coerceAtLeast(if (debugLogBytes > 0L) 1L else 0L)} KB / 200 KB",
+                        style = monoStyle(10.sp, FontWeight.Bold, colors.accent)
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    "Rolling local log of service lifecycle, permissions, GPS restarts, multipath rejections, and crashes (no coordinates stored).",
+                    fontSize = 11.sp,
+                    color = colors.textMuted
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { shareDebugLog() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.BugReport, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("SHARE DEBUG LOG (.TXT)", style = monoStyle(11.sp, FontWeight.Bold, colors.textPrimary))
+                }
             }
         }
 

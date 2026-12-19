@@ -116,6 +116,10 @@ object TelemetryStore {
                 db.findResumableFlight(dep?.code, arr?.code, minEndMs)
             }.getOrNull()
             if (resumable != null && resumable.pointCount > 0) {
+                DiagnosticsLogger.log(
+                    "FLIGHT",
+                    "Auto-resumed flightId=${resumable.id} pts=${resumable.pointCount} elapsed=${resumable.elapsedSeconds}s (startup)"
+                )
                 val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
                 val profile = recentPoints
                     .filterIndexed { idx, _ -> idx % 2 == 0 }
@@ -242,6 +246,10 @@ object TelemetryStore {
                     db.findResumableFlight(cur.depAirport?.code, cur.arrAirport?.code, minEndMs)
                 }.getOrNull()
                 if (resumable != null) {
+                    DiagnosticsLogger.log(
+                        "FLIGHT",
+                        "Auto-resumed flightId=${resumable.id} pts=${resumable.pointCount} elapsed=${resumable.elapsedSeconds}s (ensure)"
+                    )
                     val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
                     _telemetry.update {
                         it.copy(
@@ -261,6 +269,7 @@ object TelemetryStore {
             }
 
             val newId = db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
+            DiagnosticsLogger.log("FLIGHT", "Created flightId=$newId isSim=$isSimulated")
             _telemetry.update { it.copy(activeFlightId = newId) }
             refreshSavedFlights()
             return newId
@@ -325,6 +334,8 @@ object TelemetryStore {
                         maxG = cur.gMax,
                         totalPointCount = cur.recordedPointCount
                     )
+                }.onFailure { err ->
+                    DiagnosticsLogger.log("DB", "Blocking flush failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
                 }
             }
         }
@@ -349,6 +360,8 @@ object TelemetryStore {
                     maxG = cur.gMax,
                     totalPointCount = cur.recordedPointCount
                 )
+            }.onFailure { err ->
+                DiagnosticsLogger.log("DB", "Async flush failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
             }
         }
     }

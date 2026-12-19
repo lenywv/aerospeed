@@ -125,12 +125,17 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticsLogger.init(this)
         TelemetryStore.init(this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         pressureSensor = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)
         accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
+        DiagnosticsLogger.log(
+            "SVC",
+            "onCreate barometer=${pressureSensor != null} accel=${accelSensor != null}"
+        )
         TelemetryStore.updateTelemetry { it.copy(hasBarometer = pressureSensor != null) }
 
         createNotificationChannel()
@@ -141,6 +146,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        DiagnosticsLogger.log("SVC", "onStartCommand action=${intent?.action ?: "null"} startId=$startId")
         promoteToForegroundIfPermitted("Standby — Ready for GPS")
         when (intent?.action) {
             ACTION_START -> startGpsAndGnss()
@@ -164,6 +170,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        DiagnosticsLogger.log("SVC", "onDestroy fg=$foregroundActive")
         stopSimulator(resetAfter = false)
         timerJob?.cancel()
         serviceScope.cancel()
@@ -183,6 +190,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         ) == PackageManager.PERMISSION_GRANTED
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !(hasFine || hasCoarse)) {
+            DiagnosticsLogger.logThrottled(
+                "fgs_skip_perm",
+                30_000L,
+                "SVC",
+                "FGS promote skipped: missing location permission"
+            )
             return false
         }
 
@@ -194,8 +207,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 startForeground(NOTIF_ID, notification)
             }
             foregroundActive = true
+            DiagnosticsLogger.log("SVC", "Promoted to location foreground service")
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("SVC", "FGS promote failed: ${e::class.java.simpleName}: ${e.message}")
             false
         }
     }
@@ -287,6 +302,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     }
 
     private fun restartGpsAndGnss() {
+        DiagnosticsLogger.log("GPS", "Manual GPS/GNSS restart requested")
         stopGpsAndGnss()
         clearTrackingAnchors()
         TelemetryStore.updateTelemetry {
@@ -306,6 +322,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasFine) {
+            DiagnosticsLogger.logThrottled("gps_no_fine", 30_000L, "GPS", "startGpsAndGnss aborted: ACCESS_FINE_LOCATION not granted")
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "PRECISE LOCATION NEEDED") }
             return
         }
@@ -315,6 +332,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }.getOrDefault(false)
 
         if (!hasGpsProvider) {
+            DiagnosticsLogger.log("GPS", "NO GPS HARDWARE reported by LocationManager")
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "NO GPS HARDWARE") }
             return
         }
@@ -379,6 +397,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 }
             }
 
+            if (!wasRegistered) {
+                DiagnosticsLogger.log("GPS", "Started GPS+GNSS listeners gpsEnabled=$gpsEnabled gnss=$gnssRegistered")
+            }
             val cur = TelemetryStore.telemetry.value
             if (!wasRegistered || (!cur.hasFix && !cur.isSimulating)) {
                 TelemetryStore.updateTelemetry {
@@ -389,8 +410,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 }
             }
         } catch (e: SecurityException) {
+            DiagnosticsLogger.log("GPS", "SecurityException starting GPS: ${e.message}")
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION DENIED") }
         } catch (e: Exception) {
+            DiagnosticsLogger.log("GPS", "Error starting GPS: ${e::class.java.simpleName}: ${e.message}")
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "GPS INIT ERROR") }
         }
     }
@@ -430,6 +453,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 if (!cur.isSimulating && cur.hasFix && lastCallbackElapsedMs > 0L) {
                     val ageSec = (SystemClock.elapsedRealtime() - lastCallbackElapsedMs) / 1000L
                     if (ageSec >= 15L) {
+                        DiagnosticsLogger.logThrottled(
+                            "gps_stale",
+                            30_000L,
+                            "GPS",
+                            "Signal stale age=${ageSec}s sats=${cur.satellitesInUse}/${cur.satellitesInView}"
+                        )
                         TelemetryStore.updateTelemetry {
                             it.copy(gpsStatusLabel = "SIGNAL STALE (${ageSec}s)")
                         }
@@ -444,16 +473,19 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val cur = TelemetryStore.telemetry.value
         val next = !cur.isRecording
         if (next) {
-            TelemetryStore.ensureActiveFlightId(cur.isSimulating)
+            val id = TelemetryStore.ensureActiveFlightId(cur.isSimulating)
             TelemetryStore.setRecordingState(true)
+            DiagnosticsLogger.log("FLIGHT", "Recording started flightId=$id isSim=${cur.isSimulating}")
         } else {
             TelemetryStore.setRecordingState(false)
             TelemetryStore.flushPendingPoints()
+            DiagnosticsLogger.log("FLIGHT", "Recording paused flightId=${cur.activeFlightId} pts=${cur.recordedPointCount}")
         }
         updateNotificationIfDue(force = true)
     }
 
     private fun resetSession() {
+        DiagnosticsLogger.log("FLIGHT", "Session reset requested prevFlightId=${TelemetryStore.telemetry.value.activeFlightId}")
         clearTrackingAnchors()
         TelemetryStore.resetCurrentSession()
         updateNotificationIfDue(force = true)
@@ -492,12 +524,14 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     override fun onProviderDisabled(provider: String) {
         if (provider == LocationManager.GPS_PROVIDER && !TelemetryStore.telemetry.value.isSimulating) {
+            DiagnosticsLogger.log("GPS", "GPS_PROVIDER disabled in settings")
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "GPS OFF IN SETTINGS") }
         }
     }
 
     override fun onProviderEnabled(provider: String) {
         if (provider == LocationManager.GPS_PROVIDER && !TelemetryStore.telemetry.value.isSimulating) {
+            DiagnosticsLogger.log("GPS", "GPS_PROVIDER enabled in settings")
             startGpsAndGnss()
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "SEARCHING SATELLITES") }
         }
@@ -589,6 +623,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         // Reject severely degraded cabin multipath fixes once locked (> 1200m),
         // without touching lastPosElapsedMs or lastAltElapsedMs.
         if (!isSim && cur.hasFix && accuracyM > 1200f) {
+            DiagnosticsLogger.logThrottled(
+                "weak_fix",
+                10_000L,
+                "GPS_FILTER",
+                "Rejected degraded fix hAcc=${accuracyM.roundToInt()}m"
+            )
             TelemetryStore.updateTelemetry {
                 it.copy(
                     gpsAccuracyM = accuracyM,
@@ -612,6 +652,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 val tightAcc = accuracyM <= 80f && (verticalAccuracyM == null || verticalAccuracyM <= 80f)
                 if (jumpDistM > maxPlausibleReachM || !tightAcc) {
                     jumpCandidateCount = 0
+                    DiagnosticsLogger.logThrottled(
+                        "h_jump_drop",
+                        5_000L,
+                        "GPS_FILTER",
+                        "Rejected H-jump dist=${jumpDistM.roundToInt()}m spd=${jumpSpeedMs.roundToInt()}m/s dt=${"%.1f".format(dtSecCheck)}s hAcc=${accuracyM.roundToInt()}m vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                    )
                     return
                 }
 
@@ -627,10 +673,20 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 jumpCandidateTimeMs = fixElapsedMs
 
                 if (jumpCandidateCount < 5) {
+                    DiagnosticsLogger.logThrottled(
+                        "h_jump_cand",
+                        5_000L,
+                        "GPS_FILTER",
+                        "H-jump candidate $jumpCandidateCount/5 dist=${jumpDistM.roundToInt()}m spd=${jumpSpeedMs.roundToInt()}m/s hAcc=${accuracyM.roundToInt()}m"
+                    )
                     return
                 }
                 // 5 consecutive tight-accuracy coherent fixes: resync horizontal anchor cleanly.
                 // Keep lastAltM intact unless vertical accuracy is also tight (prevents 2D ghost flips).
+                DiagnosticsLogger.log(
+                    "GPS_FILTER",
+                    "H-anchor resynced after 5 coherent fixes dist=${jumpDistM.roundToInt()}m hAcc=${accuracyM.roundToInt()}m vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                )
                 jumpCandidateCount = 0
                 lastLat = Double.NaN
                 lastLon = Double.NaN
@@ -673,14 +729,30 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                     altCandidateTimeMs = fixElapsedMs
 
                     if (altCandidateCount >= 4) {
+                        DiagnosticsLogger.log(
+                            "GPS_FILTER",
+                            "V-anchor resynced after 4 tight-VDOP fixes dAlt=${dAltM.roundToInt()}m vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                        )
                         altCandidateCount = 0
                         altResynced = true
                         acceptNewAlt = true
                     } else {
+                        DiagnosticsLogger.logThrottled(
+                            "v_jump_drop",
+                            5_000L,
+                            "GPS_FILTER",
+                            "Held altitude on V-spike cand=$altCandidateCount/4 dAlt=${dAltM.roundToInt()}m vSpd=${vertSpeedMs.roundToInt()}m/s vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                        )
                         acceptNewAlt = false
                     }
                 } else {
                     altCandidateCount = 0
+                    DiagnosticsLogger.logThrottled(
+                        "v_jump_drop",
+                        5_000L,
+                        "GPS_FILTER",
+                        "Held altitude on poor-VDOP V-spike dAlt=${dAltM.roundToInt()}m vSpd=${vertSpeedMs.roundToInt()}m/s vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                    )
                     acceptNewAlt = false
                 }
             } else {
@@ -777,9 +849,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         // Auto-start recording when airborne (> 75 kts) so passengers never lose a flight
         var isRecording = cur.isRecording
         if (!isRecording && !isSim && speedKts > 75.0) {
-            TelemetryStore.ensureActiveFlightId(false)
+            val id = TelemetryStore.ensureActiveFlightId(false)
             TelemetryStore.setRecordingState(true)
             isRecording = true
+            DiagnosticsLogger.log("FLIGHT", "Auto-started recording (>75 kts) flightId=$id spd=${speedKts.roundToInt()}kts")
         }
 
         val trackPoint = TrackPoint(
@@ -861,6 +934,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         // Flush any existing real flight safely first so we never destroy user's recorded data!
         TelemetryStore.flushPendingPoints()
         resetSession()
+        DiagnosticsLogger.log("SIM", "Demo simulator started")
 
         val cur = TelemetryStore.telemetry.value
         val dep = cur.depAirport ?: TelemetryStore.assets.findAirportByCode("DEL")
@@ -948,9 +1022,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     }
 
     private fun stopSimulator(resetAfter: Boolean = true) {
+        val wasRunning = simJob != null
         simJob?.cancel()
         simJob = null
         TelemetryStore.flushPendingPoints()
+        if (wasRunning) {
+            DiagnosticsLogger.log("SIM", "Demo simulator stopped resetAfter=$resetAfter")
+        }
         if (resetAfter) {
             resetSession()
             TelemetryStore.updateTelemetry {

@@ -18,6 +18,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,12 +35,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aerospeed.flight.data.CockpitTheme
 import com.aerospeed.flight.data.Constellation
 import com.aerospeed.flight.data.SatelliteInfo
 import com.aerospeed.flight.data.TelemetryState
 import com.aerospeed.flight.service.FlightTrackingService
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import kotlinx.coroutines.delay
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -48,6 +55,36 @@ import kotlin.math.sin
 fun SatellitesScreen(telemetry: TelemetryState) {
     val colors = LocalCockpitColors.current
     val context = LocalContext.current
+    val isNightRed = telemetry.cockpitTheme == CockpitTheme.NIGHT_RED
+
+    val lblPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+    }
+    val satPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+    }
+
+    var waitSec by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(!telemetry.hasFix && !telemetry.isSimulating, telemetry.searchStartEpochMs) {
+        if (!telemetry.hasFix && !telemetry.isSimulating) {
+            while (true) {
+                waitSec = ((System.currentTimeMillis() - telemetry.searchStartEpochMs) / 1000L).coerceAtLeast(0L)
+                delay(1000L)
+            }
+        } else {
+            waitSec = 0L
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -57,11 +94,12 @@ fun SatellitesScreen(telemetry: TelemetryState) {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Summary KPI strip
+        val safeAcc = telemetry.gpsAccuracyM.takeIf { it.isFinite() && it >= 0f }
         CockpitCard {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 SubMetric("IN FIX", telemetry.satellitesInUse.toString())
                 SubMetric("IN VIEW", telemetry.satellitesInView.toString())
-                SubMetric("ACCURACY", if (telemetry.hasFix) "±${telemetry.gpsAccuracyM.roundToInt()}m" else "---")
+                SubMetric("ACCURACY", if (telemetry.hasFix && safeAcc != null) "±${safeAcc.roundToInt()}m" else "---")
                 val constCount = telemetry.satellites.filter { it.usedInFix }.map { it.constellation }.distinct().size
                 SubMetric("SYSTEMS", constCount.toString())
             }
@@ -131,33 +169,23 @@ fun SatellitesScreen(telemetry: TelemetryState) {
                     drawLine(colors.border.copy(alpha = 0.7f), Offset(cx, cy - r), Offset(cx, cy + r), 1f)
                     drawLine(colors.border.copy(alpha = 0.7f), Offset(cx - r, cy), Offset(cx + r, cy), 1f)
 
-                    val lblPaint = Paint().apply {
-                        isAntiAlias = true
-                        textAlign = Paint.Align.CENTER
-                        textSize = 10.dp.toPx()
-                        typeface = Typeface.MONOSPACE
-                        isFakeBoldText = true
-                        color = colors.textMuted.toArgb()
-                    }
+                    lblPaint.textSize = 10.dp.toPx()
+                    lblPaint.color = colors.textMuted.toArgb()
                     drawContext.canvas.nativeCanvas.drawText("N", cx, cy - r - 4.dp.toPx(), lblPaint)
                     drawContext.canvas.nativeCanvas.drawText("S", cx, cy + r + 11.dp.toPx(), lblPaint)
                     drawContext.canvas.nativeCanvas.drawText("E", cx + r + 8.dp.toPx(), cy + 3.dp.toPx(), lblPaint)
                     drawContext.canvas.nativeCanvas.drawText("W", cx - r - 8.dp.toPx(), cy + 3.dp.toPx(), lblPaint)
 
-                    val satPaint = Paint().apply {
-                        isAntiAlias = true
-                        textAlign = Paint.Align.CENTER
-                        textSize = 8.dp.toPx()
-                        typeface = Typeface.MONOSPACE
-                        isFakeBoldText = true
-                    }
+                    satPaint.textSize = 8.dp.toPx()
 
                     for (sat in telemetry.satellites) {
-                        val elevNorm = (90f - sat.elevationDeg.coerceIn(0f, 90f)) / 90f
-                        val rad = Math.toRadians(sat.azimuthDeg - 90.0)
+                        val safeElev = sat.elevationDeg.takeIf { it.isFinite() }?.coerceIn(0f, 90f) ?: 0f
+                        val safeAz = sat.azimuthDeg.takeIf { it.isFinite() } ?: 0f
+                        val elevNorm = (90f - safeElev) / 90f
+                        val rad = Math.toRadians(safeAz - 90.0)
                         val sx = cx + (r * elevNorm * cos(rad)).toFloat()
                         val sy = cy + (r * elevNorm * sin(rad)).toFloat()
-                        val c = constellationColor(sat.constellation)
+                        val c = constellationColor(sat.constellation, isNightRed)
 
                         if (sat.usedInFix) {
                             drawCircle(color = c, radius = 7.dp.toPx(), center = Offset(sx, sy))
@@ -191,7 +219,7 @@ fun SatellitesScreen(telemetry: TelemetryState) {
                     Constellation.NAVIC
                 ).forEach { c ->
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(constellationColor(c)))
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(constellationColor(c, isNightRed)))
                         Text(c.shortCode, style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
                     }
                 }
@@ -200,7 +228,6 @@ fun SatellitesScreen(telemetry: TelemetryState) {
 
         // Window-Seat Cold-Start Coach
         if (!telemetry.hasFix && !telemetry.isSimulating) {
-            val waitSec = ((System.currentTimeMillis() - telemetry.searchStartEpochMs) / 1000L).coerceAtLeast(0L)
             CockpitCard {
                 Text("IN-FLIGHT GPS ACQUISITION COACH", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber))
                 Spacer(modifier = Modifier.height(4.dp))
@@ -232,7 +259,7 @@ fun SatellitesScreen(telemetry: TelemetryState) {
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     telemetry.satellites.take(18).forEach { sat ->
-                        SatelliteSignalRow(sat)
+                        SatelliteSignalRow(sat, isNightRed)
                     }
                 }
             }
@@ -241,10 +268,11 @@ fun SatellitesScreen(telemetry: TelemetryState) {
 }
 
 @Composable
-private fun SatelliteSignalRow(sat: SatelliteInfo) {
+private fun SatelliteSignalRow(sat: SatelliteInfo, isNightRed: Boolean) {
     val colors = LocalCockpitColors.current
-    val c = constellationColor(sat.constellation)
-    val frac = (sat.cn0DbHz / 50f).coerceIn(0f, 1f)
+    val c = constellationColor(sat.constellation, isNightRed)
+    val safeCn0 = sat.cn0DbHz.takeIf { it.isFinite() && it >= 0f } ?: 0f
+    val frac = (safeCn0 / 50f).coerceIn(0f, 1f)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -272,7 +300,7 @@ private fun SatelliteSignalRow(sat: SatelliteInfo) {
             )
         }
         Text(
-            text = "${sat.cn0DbHz.roundToInt()} dB",
+            text = "${safeCn0.roundToInt()} dB",
             style = monoStyle(11.sp, FontWeight.Bold, colors.textPrimary),
             modifier = Modifier.width(44.dp)
         )
@@ -284,12 +312,25 @@ private fun SatelliteSignalRow(sat: SatelliteInfo) {
     }
 }
 
-private fun constellationColor(c: Constellation): Color = when (c) {
-    Constellation.GPS -> Color(0xFF00E5FF)
-    Constellation.GALILEO -> Color(0xFFB388FF)
-    Constellation.GLONASS -> Color(0xFFFFB700)
-    Constellation.BEIDOU -> Color(0xFF00E676)
-    Constellation.NAVIC -> Color(0xFFFF6D00)
-    Constellation.QZSS -> Color(0xFFFF4081)
-    else -> Color(0xFF90A4AE)
-}
+private fun constellationColor(c: Constellation, isNightRed: Boolean): Color =
+    if (isNightRed) {
+        when (c) {
+            Constellation.GPS -> Color(0xFFFF453A)
+            Constellation.GALILEO -> Color(0xFFFF7A59)
+            Constellation.GLONASS -> Color(0xFFFF9E44)
+            Constellation.BEIDOU -> Color(0xFFD9382E)
+            Constellation.NAVIC -> Color(0xFFFF5E3A)
+            Constellation.QZSS -> Color(0xFFE05248)
+            else -> Color(0xFFA8463E)
+        }
+    } else {
+        when (c) {
+            Constellation.GPS -> Color(0xFF00E5FF)
+            Constellation.GALILEO -> Color(0xFFB388FF)
+            Constellation.GLONASS -> Color(0xFFFFB700)
+            Constellation.BEIDOU -> Color(0xFF00E676)
+            Constellation.NAVIC -> Color(0xFFFF6D00)
+            Constellation.QZSS -> Color(0xFFFF4081)
+            else -> Color(0xFF90A4AE)
+        }
+    }

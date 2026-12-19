@@ -47,6 +47,9 @@ object TelemetryStore {
     private val _sensors = MutableStateFlow(SensorTelemetry())
     val sensors: StateFlow<SensorTelemetry> = _sensors.asStateFlow()
 
+    private val _mapUiState = MutableStateFlow(MapUiState())
+    val mapUiState: StateFlow<MapUiState> = _mapUiState.asStateFlow()
+
     private val _savedFlights = MutableStateFlow<List<FlightRecord>>(emptyList())
     val savedFlights: StateFlow<List<FlightRecord>> = _savedFlights.asStateFlow()
 
@@ -168,6 +171,10 @@ object TelemetryStore {
 
     fun updateSensors(transform: (SensorTelemetry) -> SensorTelemetry) {
         _sensors.update(transform)
+    }
+
+    fun updateMapUiState(transform: (MapUiState) -> MapUiState) {
+        _mapUiState.update(transform)
     }
 
     fun setSpeedUnit(unit: SpeedUnit) {

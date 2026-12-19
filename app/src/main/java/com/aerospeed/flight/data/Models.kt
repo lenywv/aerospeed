@@ -213,3 +213,13 @@ data class SensorTelemetry(
     val gMin: Float = 1.0f,
     val gMax: Float = 1.0f
 )
+
+@Immutable
+data class MapUiState(
+    val layerMode: MapLayerMode = MapLayerMode.VECTOR,
+    val showTerminator: Boolean = true,
+    val centerX: Double = AviationMath.lonToMercatorX(77.1),
+    val centerY: Double = AviationMath.latToMercatorY(22.0),
+    val zoomLevel: Double = 3.2,
+    val followPlane: Boolean = true
+)

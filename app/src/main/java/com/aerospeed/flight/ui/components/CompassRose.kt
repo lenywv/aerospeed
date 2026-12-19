@@ -34,7 +34,18 @@ fun CompassRose(
     size: Dp = 128.dp
 ) {
     val colors = LocalCockpitColors.current
-    var continuousDeg by remember { mutableStateOf(0.0) }
+    var continuousDeg by remember { mutableDoubleStateOf(0.0) }
+    val textPaint = remember {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+    }
+    val bugPath = remember { Path() }
+    val planePath = remember { Path() }
+    val cardinals = remember { listOf(0 to "N", 90 to "E", 180 to "S", 270 to "W") }
 
     LaunchedEffect(trackDeg) {
         if (trackDeg != null && !trackDeg.isNaN()) {
@@ -89,15 +100,8 @@ fun CompassRose(
             }
 
             // Cardinal letters
-            val textPaint = android.graphics.Paint().apply {
-                isAntiAlias = true
-                textAlign = android.graphics.Paint.Align.CENTER
-                textSize = 10.dp.toPx()
-                typeface = android.graphics.Typeface.MONOSPACE
-                isFakeBoldText = true
-            }
+            textPaint.textSize = 10.dp.toPx()
             val labelR = r - 18.dp.toPx()
-            val cardinals = listOf(0 to "N", 90 to "E", 180 to "S", 270 to "W")
             for ((deg, lbl) in cardinals) {
                 val rad = Math.toRadians(deg - 90.0)
                 val lx = cx + (labelR * cos(rad)).toFloat()
@@ -118,19 +122,21 @@ fun CompassRose(
                 val b1y = cy + (baseR * sin(bRad) + spread * sin(perp)).toFloat()
                 val b2x = cx + (baseR * cos(bRad) - spread * cos(perp)).toFloat()
                 val b2y = cy + (baseR * sin(bRad) - spread * sin(perp)).toFloat()
-                val bug = Path().apply {
+                bugPath.rewind()
+                bugPath.apply {
                     moveTo(tipX, tipY)
                     lineTo(b1x, b1y)
                     lineTo(b2x, b2y)
                     close()
                 }
-                drawPath(bug, color = colors.amber)
+                drawPath(bugPath, color = colors.amber)
             }
         }
 
         // Fixed aircraft silhouette in center
         val s = 1.05.dp.toPx()
-        val plane = Path().apply {
+        planePath.rewind()
+        planePath.apply {
             moveTo(cx, cy - 11 * s)
             lineTo(cx + 2 * s, cy - 3 * s)
             lineTo(cx + 11 * s, cy + 2 * s)
@@ -149,6 +155,6 @@ fun CompassRose(
             lineTo(cx - 2 * s, cy - 3 * s)
             close()
         }
-        drawPath(plane, color = colors.accent)
+        drawPath(planePath, color = colors.accent)
     }
 }

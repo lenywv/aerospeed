@@ -29,15 +29,51 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.*
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.*
+
+private class ProjectedPoly(
+    val coords: FloatArray,
+    val minMx: Float,
+    val maxMx: Float,
+    val minMy: Float,
+    val maxMy: Float
+)
+
+private fun precomputeMercatorPolys(rings: List<FloatArray>): List<ProjectedPoly> {
+    if (rings.isEmpty()) return emptyList()
+    return rings.mapNotNull { ring ->
+        if (ring.size < 4) return@mapNotNull null
+        val out = FloatArray(ring.size)
+        var minMx = Float.POSITIVE_INFINITY
+        var maxMx = Float.NEGATIVE_INFINITY
+        var minMy = Float.POSITIVE_INFINITY
+        var maxMy = Float.NEGATIVE_INFINITY
+        var idx = 0
+        while (idx < ring.size - 1) {
+            val mx = AviationMath.lonToMercatorX(ring[idx].toDouble()).toFloat()
+            val my = AviationMath.latToMercatorY(ring[idx + 1].toDouble()).toFloat()
+            out[idx] = mx
+            out[idx + 1] = my
+            if (mx < minMx) minMx = mx
+            if (mx > maxMx) maxMx = mx
+            if (my < minMy) minMy = my
+            if (my > maxMy) maxMy = my
+            idx += 2
+        }
+        ProjectedPoly(out, minMx, maxMx, minMy, maxMy)
+    }
+}
 
 /**
  * Full-screen true Web Mercator Offline Moving Map:
@@ -54,21 +90,74 @@ fun MapScreen(telemetry: TelemetryState) {
     val colors = LocalCockpitColors.current
     val mapStatus by TelemetryStore.maps.status.collectAsState()
     val tileRevision by TelemetryStore.maps.tileRevision.collectAsState()
+    val assetsRevision by TelemetryStore.assets.assetsRevision.collectAsState()
+    val uiState by TelemetryStore.mapUiState.collectAsState()
 
-    var layerMode by remember { mutableStateOf(MapLayerMode.VECTOR) }
-    var showTerminator by remember { mutableStateOf(true) }
     var showDownloadSheet by remember { mutableStateOf(false) }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
-    // Camera state in normalized Web Mercator coordinates [0..1]
-    var centerX by remember { mutableDoubleStateOf(AviationMath.lonToMercatorX(77.1)) }
-    var centerY by remember { mutableDoubleStateOf(AviationMath.latToMercatorY(22.0)) }
-    var zoomLevel by remember { mutableDoubleStateOf(3.2) } // Web Mercator zoom (1.0 .. 11.0)
-    var followPlane by remember { mutableStateOf(true) }
+    val layerMode = uiState.layerMode
+    val showTerminator = uiState.showTerminator
+    val centerX = uiState.centerX
+    val centerY = uiState.centerY
+    val zoomLevel = uiState.zoomLevel
+    val followPlane = uiState.followPlane
 
-    LaunchedEffect(telemetry.lat, telemetry.lon, telemetry.hasFix, telemetry.isSimulating, followPlane) {
-        if (followPlane && (telemetry.hasFix || telemetry.isSimulating)) {
-            centerX = AviationMath.lonToMercatorX(telemetry.lon)
-            centerY = AviationMath.latToMercatorY(telemetry.lat)
+    // Precompute normalized Mercator projections + bounding boxes once when vector assets load
+    val projectedLand = remember(assetsRevision, mapStatus.hasHdVectorPack) {
+        precomputeMercatorPolys(TelemetryStore.assets.activeLandPolygons)
+    }
+    val projectedLakes = remember(assetsRevision, mapStatus.hasHdVectorPack) {
+        precomputeMercatorPolys(TelemetryStore.assets.hdLakePolygons)
+    }
+    val projectedBorders = remember(assetsRevision, mapStatus.hasHdVectorPack) {
+        precomputeMercatorPolys(TelemetryStore.assets.hdBorderLines)
+    }
+
+    // Hoisted reusable drawing objects (zero per-frame Path/Paint/Rect allocations)
+    val reusablePath = remember { Path() }
+    val dstRect = remember { RectF() }
+    val srcRect = remember { Rect() }
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 8f)) }
+    val labelPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            typeface = Typeface.MONOSPACE
+            isFakeBoldText = true
+        }
+    }
+
+    // Refresh astronomical subsolar point once per minute rather than per-frame
+    val subsolar by produceState(initialValue = AviationMath.subsolarPoint(System.currentTimeMillis())) {
+        while (true) {
+            value = AviationMath.subsolarPoint(System.currentTimeMillis())
+            delay(60_000L)
+        }
+    }
+
+    LaunchedEffect(
+        telemetry.lat,
+        telemetry.lon,
+        telemetry.hasFix,
+        telemetry.isSimulating,
+        telemetry.depAirport,
+        followPlane
+    ) {
+        if (!followPlane) return@LaunchedEffect
+        if (telemetry.hasFix || telemetry.isSimulating) {
+            TelemetryStore.updateMapUiState {
+                it.copy(
+                    centerX = AviationMath.lonToMercatorX(telemetry.lon),
+                    centerY = AviationMath.latToMercatorY(telemetry.lat)
+                )
+            }
+        } else if (telemetry.depAirport != null) {
+            TelemetryStore.updateMapUiState {
+                it.copy(
+                    centerX = AviationMath.lonToMercatorX(telemetry.depAirport.lon),
+                    centerY = AviationMath.latToMercatorY(telemetry.depAirport.lat)
+                )
+            }
         }
     }
 
@@ -77,15 +166,35 @@ fun MapScreen(telemetry: TelemetryState) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
+                .onSizeChanged { canvasSize = it }
                 .pointerInput(Unit) {
-                    detectTransformGestures { _, pan, zoom, _ ->
-                        followPlane = false
-                        if (zoom != 1f) {
-                            zoomLevel = (zoomLevel + ln(zoom.toDouble()) / ln(2.0)).coerceIn(1.2, 11.0)
+                    detectTransformGestures { centroid, pan, zoom, _ ->
+                        TelemetryStore.updateMapUiState { cur ->
+                            val oldZoom = cur.zoomLevel
+                            val oldWorldPx = 256.0 * 2.0.pow(oldZoom)
+                            val newZoom = if (zoom != 1f) {
+                                (oldZoom + ln(zoom.toDouble()) / ln(2.0)).coerceIn(1.2, 11.0)
+                            } else oldZoom
+                            val newWorldPx = 256.0 * 2.0.pow(newZoom)
+
+                            val w = canvasSize.width.toDouble()
+                            val h = canvasSize.height.toDouble()
+                            val (nextCx, nextCy) = if (w > 0.0 && h > 0.0 && zoom != 1f) {
+                                val targetMx = cur.centerX + (centroid.x - w / 2.0) / oldWorldPx
+                                val targetMy = cur.centerY + (centroid.y - h / 2.0) / oldWorldPx
+                                val nx = targetMx - (centroid.x + pan.x - w / 2.0) / newWorldPx
+                                val ny = targetMy - (centroid.y + pan.y - h / 2.0) / newWorldPx
+                                nx to ny
+                            } else {
+                                (cur.centerX - pan.x / newWorldPx) to (cur.centerY - pan.y / newWorldPx)
+                            }
+                            cur.copy(
+                                followPlane = false,
+                                zoomLevel = newZoom,
+                                centerX = ((nextCx % 1.0) + 1.0) % 1.0,
+                                centerY = nextCy.coerceIn(0.05, 0.95)
+                            )
                         }
-                        val worldPx = 256.0 * 2.0.pow(zoomLevel)
-                        centerX = ((centerX - pan.x / worldPx) % 1.0 + 1.0) % 1.0
-                        centerY = (centerY - pan.y / worldPx).coerceIn(0.05, 0.95)
                     }
                 }
         ) {
@@ -130,65 +239,76 @@ fun MapScreen(telemetry: TelemetryState) {
             }
 
             // 3. Vector Base Layer (always drawn underneath so any missing tile falls back seamlessly!)
-            val landPolys = TelemetryStore.assets.activeLandPolygons
-            val shifts = floatArrayOf(-1f, 0f, 1f)
-            for (shift in shifts) {
+            val visMinMx = centerX - (w / 2.0) / worldPx
+            val visMaxMx = centerX + (w / 2.0) / worldPx
+            val visMinMy = centerY - (h / 2.0) / worldPx
+            val visMaxMy = centerY + (h / 2.0) / worldPx
+            val maxShift = ceil(w / (2.0 * worldPx)).toInt().coerceAtLeast(1)
+
+            for (shift in -maxShift..maxShift) {
                 val leftEdge = (w / 2.0 + (shift - centerX) * worldPx).toFloat()
                 val rightEdge = (w / 2.0 + (shift + 1.0 - centerX) * worldPx).toFloat()
                 if (rightEdge < 0f || leftEdge > w) continue
 
-                for (ring in landPolys) {
-                    val path = Path()
+                for (poly in projectedLand) {
+                    if ((poly.maxMx + shift) < visMinMx || (poly.minMx + shift) > visMaxMx ||
+                        poly.maxMy < visMinMy || poly.minMy > visMaxMy
+                    ) continue
+                    reusablePath.rewind()
+                    val ring = poly.coords
                     var idx = 0
                     while (idx < ring.size - 1) {
-                        val lon = ring[idx].toDouble()
-                        val lat = ring[idx + 1].toDouble()
-                        val mx = AviationMath.lonToMercatorX(lon) + shift
-                        val sx = (w / 2.0 + (mx - centerX) * worldPx).toFloat()
-                        val sy = mercToScreenY(AviationMath.latToMercatorY(lat))
-                        if (idx == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+                        val sx = (w / 2.0 + (ring[idx] + shift - centerX) * worldPx).toFloat()
+                        val sy = mercToScreenY(ring[idx + 1].toDouble())
+                        if (idx == 0) reusablePath.moveTo(sx, sy) else reusablePath.lineTo(sx, sy)
                         idx += 2
                     }
-                    path.close()
-                    drawPath(path, color = colors.landFill)
-                    drawPath(path, color = colors.landStroke, style = Stroke(width = 1.2f))
+                    reusablePath.close()
+                    drawPath(reusablePath, color = colors.landFill)
+                    drawPath(reusablePath, color = colors.landStroke, style = Stroke(width = 1.2f))
                 }
 
                 // HD Lakes (if 50m pack downloaded)
-                for (ring in TelemetryStore.assets.hdLakePolygons) {
-                    val path = Path()
+                for (poly in projectedLakes) {
+                    if ((poly.maxMx + shift) < visMinMx || (poly.minMx + shift) > visMaxMx ||
+                        poly.maxMy < visMinMy || poly.minMy > visMaxMy
+                    ) continue
+                    reusablePath.rewind()
+                    val ring = poly.coords
                     var idx = 0
                     while (idx < ring.size - 1) {
-                        val mx = AviationMath.lonToMercatorX(ring[idx].toDouble()) + shift
-                        val sx = (w / 2.0 + (mx - centerX) * worldPx).toFloat()
-                        val sy = mercToScreenY(AviationMath.latToMercatorY(ring[idx + 1].toDouble()))
-                        if (idx == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+                        val sx = (w / 2.0 + (ring[idx] + shift - centerX) * worldPx).toFloat()
+                        val sy = mercToScreenY(ring[idx + 1].toDouble())
+                        if (idx == 0) reusablePath.moveTo(sx, sy) else reusablePath.lineTo(sx, sy)
                         idx += 2
                     }
-                    path.close()
-                    drawPath(path, color = colors.lakeFill)
+                    reusablePath.close()
+                    drawPath(reusablePath, color = colors.lakeFill)
                 }
 
                 // HD Country Borders (if 50m pack downloaded)
-                for (line in TelemetryStore.assets.hdBorderLines) {
-                    val path = Path()
+                for (poly in projectedBorders) {
+                    if ((poly.maxMx + shift) < visMinMx || (poly.minMx + shift) > visMaxMx ||
+                        poly.maxMy < visMinMy || poly.minMy > visMaxMy
+                    ) continue
+                    reusablePath.rewind()
+                    val line = poly.coords
                     var idx = 0
                     while (idx < line.size - 1) {
-                        val mx = AviationMath.lonToMercatorX(line[idx].toDouble()) + shift
-                        val sx = (w / 2.0 + (mx - centerX) * worldPx).toFloat()
-                        val sy = mercToScreenY(AviationMath.latToMercatorY(line[idx + 1].toDouble()))
-                        if (idx == 0) path.moveTo(sx, sy) else path.lineTo(sx, sy)
+                        val sx = (w / 2.0 + (line[idx] + shift - centerX) * worldPx).toFloat()
+                        val sy = mercToScreenY(line[idx + 1].toDouble())
+                        if (idx == 0) reusablePath.moveTo(sx, sy) else reusablePath.lineTo(sx, sy)
                         idx += 2
                     }
-                    drawPath(path, color = colors.borderLine, style = Stroke(width = 1f))
+                    drawPath(reusablePath, color = colors.borderLine, style = Stroke(width = 1f))
                 }
             }
 
-            // 4. Optional Offline Cached Raster Tile Overlay (zero network calls!)
+            // 4. Optional Offline Cached Raster Tile Overlay (zero network calls; overzooms Z7 cleanly at Z8-Z11!)
             if (layerMode != MapLayerMode.VECTOR) {
                 @Suppress("UNUSED_EXPRESSION")
                 tileRevision // Trigger redraw as background tile decodes complete
-                val z = zoomLevel.roundToInt().coerceIn(2, 9)
+                val z = zoomLevel.roundToInt().coerceIn(3, 7)
                 val n = 1 shl z
                 val tileSizePx = (worldPx / n).toFloat()
                 val minTx = floor(((centerX - (w / 2.0) / worldPx) * n)).toInt() - 1
@@ -196,8 +316,6 @@ fun MapScreen(telemetry: TelemetryState) {
                 val minTy = floor(((centerY - (h / 2.0) / worldPx) * n)).toInt().coerceIn(0, n - 1)
                 val maxTy = ceil(((centerY + (h / 2.0) / worldPx) * n)).toInt().coerceIn(0, n - 1)
 
-                val dstRect = RectF()
-                val srcRect = Rect()
                 for (txRaw in minTx..maxTx) {
                     val tx = ((txRaw % n) + n) % n
                     val screenLeft = (w / 2.0 + (txRaw.toDouble() / n - centerX) * worldPx).toFloat()
@@ -213,8 +331,8 @@ fun MapScreen(telemetry: TelemetryState) {
 
             // 5. Real-Time Day/Night Solar Terminator Overlay (pure astronomical math!)
             if (showTerminator) {
-                val (declDeg, subLonDeg) = AviationMath.subsolarPoint(System.currentTimeMillis())
-                val nightPath = Path()
+                val (declDeg, subLonDeg) = subsolar
+                reusablePath.rewind()
                 val steps = 72
                 val northNight = declDeg < 0
                 val poleY = if (northNight) 0f else h
@@ -226,49 +344,44 @@ fun MapScreen(telemetry: TelemetryState) {
                     val termLat = AviationMath.terminatorLatForLon(lon, declDeg, subLonDeg)
                     val sy = mercToScreenY(AviationMath.latToMercatorY(termLat)).coerceIn(0f, h)
                     if (!started) {
-                        nightPath.moveTo(sx, sy)
+                        reusablePath.moveTo(sx, sy)
                         started = true
                     } else {
-                        nightPath.lineTo(sx, sy)
+                        reusablePath.lineTo(sx, sy)
                     }
                 }
-                nightPath.lineTo(w, poleY)
-                nightPath.lineTo(0f, poleY)
-                nightPath.close()
-                drawPath(nightPath, color = Color(0x5500030A))
+                reusablePath.lineTo(w, poleY)
+                reusablePath.lineTo(0f, poleY)
+                reusablePath.close()
+                drawPath(reusablePath, color = Color(0x5500030A))
             }
 
-            // 6. Planned Great Circle Route Arc (antimeridian-safe!)
+            // 6. Planned Great Circle Route Arc (antimeridian & wrap-seam safe!)
+            val wrapJumpThreshold = (worldPx * 0.45).toFloat()
             if (telemetry.routeArc.size >= 2) {
-                val arcPath = Path()
+                reusablePath.rewind()
                 var prevX = Float.NaN
                 for (i in telemetry.routeArc.indices) {
                     val (lat, lon) = telemetry.routeArc[i]
                     val pt = lonLatToScreen(lon, lat)
-                    if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > w * 0.45f)) {
-                        arcPath.moveTo(pt.x, pt.y)
+                    if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
+                        reusablePath.moveTo(pt.x, pt.y)
                     } else {
-                        arcPath.lineTo(pt.x, pt.y)
+                        reusablePath.lineTo(pt.x, pt.y)
                     }
                     prevX = pt.x
                 }
                 drawPath(
-                    path = arcPath,
+                    path = reusablePath,
                     color = colors.amber.copy(alpha = 0.85f),
                     style = Stroke(
                         width = 2.2.dp.toPx(),
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f))
+                        pathEffect = dashEffect
                     )
                 )
             }
 
             // 7. World Cities (from HD 50m pack when zoomed in) & Major Airports
-            val labelPaint = Paint().apply {
-                isAntiAlias = true
-                typeface = Typeface.MONOSPACE
-                isFakeBoldText = true
-            }
-
             if (zoomLevel >= 3.8 && TelemetryStore.assets.hdCities.isNotEmpty()) {
                 val maxRank = when {
                     zoomLevel >= 7.0 -> 10
@@ -307,21 +420,21 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
             }
 
-            // 8. Live Recorded Flight Trail (antimeridian-safe)
+            // 8. Live Recorded Flight Trail (antimeridian & wrap-seam safe)
             if (telemetry.liveTrail.size >= 2) {
-                val trailPath = Path()
+                reusablePath.rewind()
                 var prevX = Float.NaN
                 for (i in telemetry.liveTrail.indices) {
                     val p = telemetry.liveTrail[i]
                     val pt = lonLatToScreen(p.lon, p.lat)
-                    if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > w * 0.45f)) {
-                        trailPath.moveTo(pt.x, pt.y)
+                    if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
+                        reusablePath.moveTo(pt.x, pt.y)
                     } else {
-                        trailPath.lineTo(pt.x, pt.y)
+                        reusablePath.lineTo(pt.x, pt.y)
                     }
                     prevX = pt.x
                 }
-                drawPath(trailPath, color = colors.accent, style = Stroke(width = 3.dp.toPx()))
+                drawPath(reusablePath, color = colors.accent, style = Stroke(width = 3.dp.toPx()))
             }
 
             // 9. Aircraft Icon + Range Ring
@@ -335,7 +448,8 @@ fun MapScreen(telemetry: TelemetryState) {
                 )
                 rotate(degrees = (telemetry.trackDeg ?: 0.0).toFloat(), pivot = pos) {
                     val s = 1.15.dp.toPx()
-                    val plane = Path().apply {
+                    reusablePath.rewind()
+                    reusablePath.apply {
                         moveTo(pos.x, pos.y - 11 * s)
                         lineTo(pos.x + 2 * s, pos.y - 3 * s)
                         lineTo(pos.x + 11 * s, pos.y + 2 * s)
@@ -354,7 +468,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         lineTo(pos.x - 2 * s, pos.y - 3 * s)
                         close()
                     }
-                    drawPath(plane, color = Color.White)
+                    drawPath(reusablePath, color = colors.textPrimary)
                 }
             }
         }
@@ -382,7 +496,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .background(if (active) colors.accent else Color.Transparent)
-                            .clickable { layerMode = m }
+                            .clickable { TelemetryStore.updateMapUiState { it.copy(layerMode = m) } }
                             .padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
                         Text(
@@ -396,7 +510,7 @@ fun MapScreen(telemetry: TelemetryState) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 // Day/Night Terminator toggle
                 IconButton(
-                    onClick = { showTerminator = !showTerminator },
+                    onClick = { TelemetryStore.updateMapUiState { it.copy(showTerminator = !it.showTerminator) } },
                     modifier = Modifier
                         .size(36.dp)
                         .clip(RoundedCornerShape(8.dp))
@@ -443,20 +557,36 @@ fun MapScreen(telemetry: TelemetryState) {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             MapFab(icon = Icons.Default.Add, desc = "Zoom in") {
-                zoomLevel = (zoomLevel + 0.85).coerceAtMost(11.0)
+                TelemetryStore.updateMapUiState {
+                    it.copy(zoomLevel = (it.zoomLevel + 0.85).coerceAtMost(11.0))
+                }
             }
             MapFab(icon = Icons.Default.Remove, desc = "Zoom out") {
-                zoomLevel = (zoomLevel - 0.85).coerceAtLeast(1.2)
+                TelemetryStore.updateMapUiState {
+                    it.copy(zoomLevel = (it.zoomLevel - 0.85).coerceAtLeast(1.2))
+                }
             }
             MapFab(
                 icon = Icons.Default.MyLocation,
                 desc = "Recenter",
                 highlighted = followPlane
             ) {
-                followPlane = true
-                if (telemetry.hasFix || telemetry.isSimulating) {
-                    centerX = AviationMath.lonToMercatorX(telemetry.lon)
-                    centerY = AviationMath.latToMercatorY(telemetry.lat)
+                TelemetryStore.updateMapUiState { cur ->
+                    if (telemetry.hasFix || telemetry.isSimulating) {
+                        cur.copy(
+                            followPlane = true,
+                            centerX = AviationMath.lonToMercatorX(telemetry.lon),
+                            centerY = AviationMath.latToMercatorY(telemetry.lat)
+                        )
+                    } else if (telemetry.depAirport != null) {
+                        cur.copy(
+                            followPlane = true,
+                            centerX = AviationMath.lonToMercatorX(telemetry.depAirport.lon),
+                            centerY = AviationMath.latToMercatorY(telemetry.depAirport.lat)
+                        )
+                    } else {
+                        cur.copy(followPlane = true)
+                    }
                 }
             }
         }
@@ -587,7 +717,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         Button(
                             onClick = {
                                 if (hasRoute) {
-                                    layerMode = MapLayerMode.DARK_TILES
+                                    TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.DARK_TILES) }
                                     TelemetryStore.maps.startRouteCorridorDownload(
                                         telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.DARK_TILES
                                     )
@@ -602,7 +732,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         Button(
                             onClick = {
                                 if (hasRoute) {
-                                    layerMode = MapLayerMode.SATELLITE
+                                    TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.SATELLITE) }
                                     TelemetryStore.maps.startRouteCorridorDownload(
                                         telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.SATELLITE
                                     )

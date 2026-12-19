@@ -74,6 +74,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val fineGranted = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        hasLocationPermission = fineGranted
+        if (fineGranted) {
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
+        }
+    }
+
     private fun requestNeededPermissions() {
         val perms = mutableListOf(
             Manifest.permission.ACCESS_FINE_LOCATION,

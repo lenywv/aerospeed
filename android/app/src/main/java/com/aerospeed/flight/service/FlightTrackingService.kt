@@ -23,6 +23,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aerospeed.flight.MainActivity
@@ -54,10 +55,15 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, FlightTrackingService::class.java).apply { this.action = action }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                // Fallback if Android 14+ blocks background FGS start; try normal startService if app is foreground
+                runCatching { context.startService(intent) }
             }
         }
     }
@@ -70,13 +76,14 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var pressureSensor: Sensor? = null
     private var accelSensor: Sensor? = null
 
-    private var gpsListening = false
+    private var locationUpdatesRegistered = false
+    private var gnssRegistered = false
     private var gnssCallback: GnssStatus.Callback? = null
 
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastAltM = Double.NaN
-    private var lastFixTimeMs = 0L
+    private var lastFixElapsedMs = 0L
     private var lastNearestLookupMs = 0L
     private var lastProfileSampleMs = 0L
     private var lastNotifUpdateMs = 0L
@@ -107,7 +114,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         TelemetryStore.updateTelemetry { it.copy(hasBarometer = pressureSensor != null) }
 
         createNotificationChannel()
-        startForegroundCompat(buildNotification("Standby — Ready for GPS"))
+        if (!startForegroundCompat(buildNotification("Standby — Ready for GPS"))) {
+            // On Android 14+, starting a location FGS without location permission or from background fails.
+            // Stop cleanly instead of crashing with SecurityException / ForegroundServiceDidNotStartInTimeException.
+            stopSelf()
+            return
+        }
         registerSensors()
         startGpsAndGnss()
         startHousekeepingTimer()
@@ -125,8 +137,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            null -> {
+                // OS restarted service after process death; ensure GPS is attached if permitted
+                startGpsAndGnss()
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -141,21 +157,35 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasFine = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-            val hasCoarse = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.ACCESS_COARSE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasFine || hasCoarse) {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+    private fun startForegroundCompat(notification: Notification): Boolean {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (hasFine || hasCoarse) {
+                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                    true
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Android 14+ forbids calling startForeground() without the declared foregroundServiceType
+                    // and forbids FOREGROUND_SERVICE_TYPE_LOCATION without location permission.
+                    TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION PERMISSION NEEDED") }
+                    false
+                } else {
+                    startForeground(NOTIF_ID, notification)
+                    true
+                }
             } else {
                 startForeground(NOTIF_ID, notification)
+                true
             }
-        } else {
-            startForeground(NOTIF_ID, notification)
+        } catch (_: Exception) {
+            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION PERMISSION NEEDED") }
+            false
         }
     }
 
@@ -207,8 +237,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         } else {
             "Searching satellites (${t.satellitesInUse}/${t.satellitesInView} sats)"
         }
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, buildNotification(text))
+        }
     }
 
     private fun registerSensors() {
@@ -225,17 +257,30 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     }
 
     private fun startGpsAndGnss() {
-        if (gpsListening) return
         val hasFine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasFine) {
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION PERMISSION NEEDED") }
+            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "PRECISE LOCATION NEEDED") }
             return
         }
 
+        val hasGpsProvider = runCatching {
+            locationManager.allProviders.contains(LocationManager.GPS_PROVIDER)
+        }.getOrDefault(false)
+
+        if (!hasGpsProvider) {
+            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "NO GPS HARDWARE") }
+            return
+        }
+
+        val gpsEnabled = runCatching {
+            locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        }.getOrDefault(false)
+
         try {
-            if (locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            if (!locationUpdatesRegistered) {
+                // Register even if GPS is currently toggled off so Android delivers fixes immediately once enabled
                 locationManager.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
                     1000L,
@@ -243,59 +288,75 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                     this,
                     Looper.getMainLooper()
                 )
+                locationUpdatesRegistered = true
             }
-            val cb = object : GnssStatus.Callback() {
-                override fun onSatelliteStatusChanged(status: GnssStatus) {
-                    if (TelemetryStore.telemetry.value.isSimulating) return
-                    val count = status.satelliteCount
-                    val sats = ArrayList<SatelliteInfo>(count)
-                    var used = 0
-                    for (i in 0 until count) {
-                        val inUse = status.usedInFix(i)
-                        if (inUse) used++
-                        sats.add(
-                            SatelliteInfo(
-                                svid = status.getSvid(i),
-                                constellation = mapConstellation(status.getConstellationType(i)),
-                                cn0DbHz = status.getCn0DbHz(i),
-                                elevationDeg = status.getElevationDegrees(i),
-                                azimuthDeg = status.getAzimuthDegrees(i),
-                                usedInFix = inUse
+
+            if (!gnssRegistered) {
+                val cb = object : GnssStatus.Callback() {
+                    override fun onSatelliteStatusChanged(status: GnssStatus) {
+                        if (TelemetryStore.telemetry.value.isSimulating) return
+                        val count = status.satelliteCount
+                        val sats = ArrayList<SatelliteInfo>(count)
+                        var used = 0
+                        for (i in 0 until count) {
+                            val inUse = status.usedInFix(i)
+                            if (inUse) used++
+                            sats.add(
+                                SatelliteInfo(
+                                    svid = status.getSvid(i),
+                                    constellation = mapConstellation(status.getConstellationType(i)),
+                                    cn0DbHz = status.getCn0DbHz(i),
+                                    elevationDeg = status.getElevationDegrees(i),
+                                    azimuthDeg = status.getAzimuthDegrees(i),
+                                    usedInFix = inUse
+                                )
                             )
-                        )
-                    }
-                    sats.sortWith(compareByDescending<SatelliteInfo> { it.usedInFix }.thenByDescending { it.cn0DbHz })
-                    TelemetryStore.updateTelemetry {
-                        it.copy(
-                            satellites = sats,
-                            satellitesInUse = used,
-                            satellitesInView = count
-                        )
+                        }
+                        sats.sortWith(compareByDescending<SatelliteInfo> { it.usedInFix }.thenByDescending { it.cn0DbHz })
+                        TelemetryStore.updateTelemetry {
+                            it.copy(
+                                satellites = sats,
+                                satellitesInUse = used,
+                                satellitesInView = count
+                            )
+                        }
                     }
                 }
+                gnssCallback = cb
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        locationManager.registerGnssStatusCallback(mainExecutor, cb)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        locationManager.registerGnssStatusCallback(cb, mainHandler)
+                    }
+                    gnssRegistered = true
+                }
             }
-            gnssCallback = cb
-            locationManager.registerGnssStatusCallback(cb, mainHandler)
-            gpsListening = true
+
             TelemetryStore.updateTelemetry {
                 it.copy(
-                    gpsStatusLabel = "SEARCHING SATELLITES",
+                    gpsStatusLabel = if (gpsEnabled) "SEARCHING SATELLITES" else "GPS OFF IN SETTINGS",
                     searchStartEpochMs = System.currentTimeMillis()
                 )
             }
         } catch (e: SecurityException) {
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION DENIED") }
+        } catch (e: Exception) {
+            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "GPS INIT ERROR") }
         }
     }
 
     private fun stopGpsAndGnss() {
-        if (!gpsListening) return
-        try {
-            locationManager.removeUpdates(this)
-            gnssCallback?.let { locationManager.unregisterGnssStatusCallback(it) }
-        } catch (_: Exception) {
+        if (locationUpdatesRegistered) {
+            runCatching { locationManager.removeUpdates(this) }
+            locationUpdatesRegistered = false
         }
-        gpsListening = false
+        if (gnssRegistered) {
+            runCatching { gnssCallback?.let { locationManager.unregisterGnssStatusCallback(it) } }
+            gnssCallback = null
+            gnssRegistered = false
+        }
     }
 
     private fun mapConstellation(type: Int): Constellation = when (type) {
@@ -318,9 +379,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 if (cur.isRecording) {
                     TelemetryStore.updateTelemetry { it.copy(elapsedSeconds = it.elapsedSeconds + 1L) }
                 }
-                if (!cur.isSimulating && cur.hasFix && cur.lastFixEpochMs > 0L) {
-                    val ageSec = (System.currentTimeMillis() - cur.lastFixEpochMs) / 1000L
-                    if (ageSec >= 12L) {
+                if (!cur.isSimulating && cur.hasFix && lastFixElapsedMs > 0L) {
+                    val ageSec = (SystemClock.elapsedRealtime() - lastFixElapsedMs) / 1000L
+                    if (ageSec >= 15L) {
                         TelemetryStore.updateTelemetry {
                             it.copy(gpsStatusLabel = "SIGNAL STALE (${ageSec}s)")
                         }
@@ -348,7 +409,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         lastLat = Double.NaN
         lastLon = Double.NaN
         lastAltM = Double.NaN
-        lastFixTimeMs = 0L
+        lastFixElapsedMs = 0L
         TelemetryStore.resetCurrentSession()
         updateNotificationIfDue(force = true)
     }
@@ -379,6 +440,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     override fun onProviderEnabled(provider: String) {
         if (provider == LocationManager.GPS_PROVIDER && !TelemetryStore.telemetry.value.isSimulating) {
+            startGpsAndGnss()
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "SEARCHING SATELLITES") }
         }
     }
@@ -458,33 +520,43 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         epochMs: Long,
         isSim: Boolean
     ) {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
         val cur = TelemetryStore.telemetry.value
+        val nowElapsedMs = SystemClock.elapsedRealtime()
 
-        // Reject badly degraded cabin multipath fixes once locked
-        if (!isSim && cur.hasFix && accuracyM > 400f) {
-            TelemetryStore.updateTelemetry { it.copy(gpsAccuracyM = accuracyM) }
+        // Reject severely degraded cabin multipath fixes once locked (> 1200m),
+        // while keeping status honest instead of freezing into SIGNAL STALE.
+        if (!isSim && cur.hasFix && accuracyM > 1200f) {
+            lastFixElapsedMs = nowElapsedMs
+            TelemetryStore.updateTelemetry {
+                it.copy(
+                    gpsAccuracyM = accuracyM,
+                    gpsStatusLabel = "WEAK GPS (±${accuracyM.roundToInt()}m)",
+                    lastFixEpochMs = System.currentTimeMillis()
+                )
+            }
             return
         }
 
         // Geoid undulation N (m): H_msl = h_wgs84 - N
         val geoidN = AviationMath.geoidUndulationMeters(lat, lon, TelemetryStore.assets.egm96Grid)
-        val hasNewAlt = wgsAltM != null && !wgsAltM.isNaN()
+        val hasNewAlt = wgsAltM != null && wgsAltM.isFinite()
         val finalWgsAltM = if (hasNewAlt) wgsAltM!! else if (cur.hasAltitude) cur.wgsAltM else 0.0
         val finalMslAltM = if (hasNewAlt) finalWgsAltM - geoidN else if (cur.hasAltitude) cur.mslAltM else 0.0
         val hasAltitude = hasNewAlt || cur.hasAltitude
 
-        var computedSpeed = speedMs?.takeIf { !it.isNaN() && it >= 0.0 }
-        var computedBearing = bearingDeg?.takeIf { !it.isNaN() && it >= 0.0 }
+        var computedSpeed = speedMs?.takeIf { it.isFinite() && it >= 0.0 && it <= 420.0 }
+        var computedBearing = bearingDeg?.takeIf { it.isFinite() && it >= 0.0 }
         var deltaDistM = 0.0
         var newVsiFpm = cur.vsiFpm
 
-        if (!lastLat.isNaN() && lastFixTimeMs > 0L) {
-            val dtSec = (epochMs - lastFixTimeMs) / 1000.0
+        if (!lastLat.isNaN() && lastFixElapsedMs > 0L) {
+            val dtSec = (nowElapsedMs - lastFixElapsedMs) / 1000.0
             if (dtSec >= 0.4) {
                 val distM = AviationMath.haversineMeters(lastLat, lastLon, lat, lon)
                 val impliedSpeed = distM / dtSec
                 if (impliedSpeed <= 380.0) {
-                    if (distM > max(8.0, accuracyM * 0.5)) {
+                    if (accuracyM <= 600f && distM > max(8.0, accuracyM * 0.5)) {
                         deltaDistM = distM
                     }
                     if (computedSpeed == null) {
@@ -567,12 +639,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         lastLat = lat
         lastLon = lon
         if (hasNewAlt) lastAltM = finalMslAltM
-        lastFixTimeMs = epochMs
+        lastFixElapsedMs = nowElapsedMs
 
-        val statusLabel = if (isSim) {
-            "SIMULATOR ACTIVE"
-        } else {
-            "GPS LOCKED (±${accuracyM.roundToInt()}m)"
+        val statusLabel = when {
+            isSim -> "SIMULATOR ACTIVE"
+            accuracyM > 400f -> "WEAK GPS (±${accuracyM.roundToInt()}m)"
+            else -> "GPS LOCKED (±${accuracyM.roundToInt()}m)"
         }
 
         TelemetryStore.updateTelemetry {

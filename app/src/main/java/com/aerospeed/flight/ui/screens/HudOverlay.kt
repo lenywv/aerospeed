@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -166,13 +167,48 @@ fun HudOverlay(telemetry: TelemetryState) {
 
         // Top Controls (tap anywhere to hide for pure reflection)
         if (controlsVisible) {
+            val isSignalStale = telemetry.gpsStatusLabel.startsWith("SIGNAL STALE")
+            val showStaleGps = isSignalStale || (!telemetry.isTrackingActive && !telemetry.isSimulating)
             Row(
-                modifier = Modifier.align(Alignment.TopEnd),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                HudPill(telemetry.hudMirrorMode.label, primaryColor) { TelemetryStore.cycleHudMirrorMode() }
-                HudPill(telemetry.hudColor.label, primaryColor) { TelemetryStore.cycleHudColor() }
-                HudPill("EXIT", Color(0xFFFF3B53)) { TelemetryStore.setHudOpen(false) }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(end = 8.dp)
+                ) {
+                    if (telemetry.isRecording) {
+                        Text(
+                            text = "● REC",
+                            style = monoStyle(10.sp, FontWeight.ExtraBold, Color(0xFFFF3B30).copy(alpha = 0.85f)),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (showStaleGps) {
+                        Text(
+                            text = if (isSignalStale) "GPS STALE" else "GPS OFF",
+                            style = monoStyle(10.sp, FontWeight.Bold, Color(0xFFFFB020).copy(alpha = 0.85f)),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HudPill(telemetry.hudMirrorMode.label, primaryColor) { TelemetryStore.cycleHudMirrorMode() }
+                    HudPill(telemetry.hudColor.label, primaryColor) { TelemetryStore.cycleHudColor() }
+                    HudPill("EXIT", Color(0xFFFF3B53)) { TelemetryStore.setHudOpen(false) }
+                }
             }
             Text(
                 text = "Tap anywhere to hide controls",
@@ -214,13 +250,15 @@ private fun HudStat(
 private fun HudPill(label: String, color: Color, onClick: () -> Unit) {
     Box(
         modifier = Modifier
+            .heightIn(min = 44.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(Color(0xFF0A0A0A))
             .border(1.dp, color.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Text(label, style = monoStyle(10.sp, FontWeight.ExtraBold, color))
+        Text(label, style = monoStyle(10.sp, FontWeight.ExtraBold, color), maxLines = 1, softWrap = false)
     }
 }
 

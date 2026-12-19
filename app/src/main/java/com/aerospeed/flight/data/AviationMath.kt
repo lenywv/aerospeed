@@ -12,6 +12,8 @@ import kotlin.math.*
 object AviationMath {
     private const val EARTH_RADIUS_M = 6371000.0
     const val METERS_PER_NM = 1852.0
+    const val METERS_PER_KM = 1000.0
+    const val METERS_PER_MI = 1609.344
     const val KTS_PER_MS = 1.94384449
     const val KMH_PER_MS = 3.6
     const val MPH_PER_MS = 2.23693629
@@ -230,6 +232,29 @@ object AviationMath {
         val v = convertSpeed(ms, unit, altMeters)
         if (!v.isFinite()) return "---"
         return if (unit == SpeedUnit.MACH) String.format(Locale.US, "%.2f", v) else v.roundToInt().toString()
+    }
+
+    fun distanceUnitLabel(speedUnit: SpeedUnit): String = when (speedUnit) {
+        SpeedUnit.KTS, SpeedUnit.MACH -> "NM"
+        SpeedUnit.KMH -> "KM"
+        SpeedUnit.MPH -> "MI"
+    }
+
+    fun convertDistanceMeters(meters: Double, speedUnit: SpeedUnit): Double {
+        if (!meters.isFinite()) return 0.0
+        return when (speedUnit) {
+            SpeedUnit.KTS, SpeedUnit.MACH -> meters / METERS_PER_NM
+            SpeedUnit.KMH -> meters / METERS_PER_KM
+            SpeedUnit.MPH -> meters / METERS_PER_MI
+        }
+    }
+
+    fun formatDistance(meters: Double, speedUnit: SpeedUnit, decimals: Int = 0): String {
+        val label = distanceUnitLabel(speedUnit)
+        if (!meters.isFinite()) return "--- $label"
+        val safeDecimals = decimals.coerceAtLeast(0)
+        val value = convertDistanceMeters(meters, speedUnit)
+        return String.format(Locale.US, "%.${safeDecimals}f %s", value, label)
     }
 
     fun formatAltitude(meters: Double, unit: AltUnit, hasAltitude: Boolean): Pair<String, String> {

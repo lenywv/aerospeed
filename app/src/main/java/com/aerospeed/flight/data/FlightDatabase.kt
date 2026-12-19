@@ -12,6 +12,7 @@ import com.aerospeed.flight.service.DiagnosticsLogger
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -138,24 +139,7 @@ class FlightDatabase(private val context: Context) :
         db.beginTransactionNonExclusive()
         try {
             for (pt in points) {
-                val pcv = ContentValues().apply {
-                    put("flight_id", flightId)
-                    put("lat", pt.lat)
-                    put("lon", pt.lon)
-                    put("msl_alt_m", pt.mslAltM)
-                    put("wgs_alt_m", pt.wgsAltM)
-                    put("speed_ms", pt.speedMs)
-                    put("heading_deg", pt.headingDeg)
-                    if (pt.pressureHpa != null) put("pressure_hpa", pt.pressureHpa) else putNull("pressure_hpa")
-                    put("timestamp_ms", pt.timestampMs)
-                    if (pt.hAccM != null) put("h_acc_m", pt.hAccM) else putNull("h_acc_m")
-                    if (pt.vAccM != null) put("v_acc_m", pt.vAccM) else putNull("v_acc_m")
-                    if (pt.satsUsed != null) put("sats_used", pt.satsUsed) else putNull("sats_used")
-                    if (pt.satsInView != null) put("sats_view", pt.satsInView) else putNull("sats_view")
-                    if (pt.flightPhase != null) put("flight_phase", pt.flightPhase) else putNull("flight_phase")
-                    if (pt.altSource != null) put("alt_source", pt.altSource) else putNull("alt_source")
-                }
-                db.insert("track_points", null, pcv)
+                db.insert("track_points", null, trackPointContentValues(flightId, pt))
             }
 
             val fcv = ContentValues().apply {
@@ -178,6 +162,90 @@ class FlightDatabase(private val context: Context) :
             }
         } finally {
             db.endTransaction()
+        }
+    }
+
+    private fun trackPointContentValues(flightId: Long, pt: TrackPoint): ContentValues =
+        ContentValues().apply {
+            put("flight_id", flightId)
+            put("lat", pt.lat)
+            put("lon", pt.lon)
+            put("msl_alt_m", pt.mslAltM)
+            put("wgs_alt_m", pt.wgsAltM)
+            put("speed_ms", pt.speedMs)
+            put("heading_deg", pt.headingDeg)
+            if (pt.pressureHpa != null) put("pressure_hpa", pt.pressureHpa) else putNull("pressure_hpa")
+            put("timestamp_ms", pt.timestampMs)
+            if (pt.hAccM != null) put("h_acc_m", pt.hAccM) else putNull("h_acc_m")
+            if (pt.vAccM != null) put("v_acc_m", pt.vAccM) else putNull("v_acc_m")
+            if (pt.satsUsed != null) put("sats_used", pt.satsUsed) else putNull("sats_used")
+            if (pt.satsInView != null) put("sats_view", pt.satsInView) else putNull("sats_view")
+            if (pt.flightPhase != null) put("flight_phase", pt.flightPhase) else putNull("flight_phase")
+            if (pt.altSource != null) put("alt_source", pt.altSource) else putNull("alt_source")
+        }
+
+    fun importGpxStream(inputStream: InputStream, displayName: String? = null): FlightRecord? {
+        val parsed = GpxParser.parse(inputStream, displayName) ?: return null
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val fcv = ContentValues().apply {
+                put("start_time_ms", parsed.startTimeMs)
+                put("end_time_ms", parsed.endTimeMs)
+                if (parsed.depCode != null) put("dep_code", parsed.depCode) else putNull("dep_code")
+                if (parsed.arrCode != null) put("arr_code", parsed.arrCode) else putNull("arr_code")
+                put("max_speed_ms", parsed.maxSpeedMs)
+                put("max_alt_m", parsed.maxAltM)
+                put("total_dist_m", parsed.totalDistM)
+                put("elapsed_sec", parsed.elapsedSeconds)
+                put("min_g", 1.0f)
+                put("max_g", 1.0f)
+                put("point_count", parsed.points.size)
+                put("is_simulated", 0)
+            }
+            val flightId = db.insert("flights", null, fcv)
+            if (flightId == -1L) return null
+
+            for (pt in parsed.points) {
+                db.insert("track_points", null, trackPointContentValues(flightId, pt))
+            }
+            db.setTransactionSuccessful()
+            return FlightRecord(
+                id = flightId,
+                startTimeMs = parsed.startTimeMs,
+                endTimeMs = parsed.endTimeMs,
+                depCode = parsed.depCode,
+                arrCode = parsed.arrCode,
+                maxSpeedMs = parsed.maxSpeedMs,
+                maxAltM = parsed.maxAltM,
+                totalDistM = parsed.totalDistM,
+                elapsedSeconds = parsed.elapsedSeconds,
+                minG = 1.0f,
+                maxG = 1.0f,
+                pointCount = parsed.points.size,
+                isSimulated = false
+            )
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun updateFlightRoute(flightId: Long, depCode: String?, arrCode: String?) {
+        val cleanDep = depCode?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanArr = arrCode?.trim()?.takeIf { it.isNotEmpty() }
+        val cv = ContentValues().apply {
+            if (cleanDep != null) put("dep_code", cleanDep) else putNull("dep_code")
+            if (cleanArr != null) put("arr_code", cleanArr) else putNull("arr_code")
+        }
+        writableDatabase.update("flights", cv, "id = ?", arrayOf(flightId.toString()))
+    }
+
+    fun deleteEmptyFlights(excludeFlightId: Long? = null) {
+        val db = writableDatabase
+        if (excludeFlightId != null) {
+            db.delete("flights", "point_count = 0 AND id != ?", arrayOf(excludeFlightId.toString()))
+        } else {
+            db.delete("flights", "point_count = 0", null)
         }
     }
 

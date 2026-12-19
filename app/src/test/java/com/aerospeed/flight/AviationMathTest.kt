@@ -457,6 +457,52 @@ class AviationMathTest {
     }
 
     @Test
+    fun distanceFormattingMatchesSpeedUnitAndStaysUsLocaleSafe() {
+        val prev = Locale.getDefault()
+        val testLocales = listOf(Locale("tr", "TR"), Locale.GERMANY)
+        try {
+            for (loc in testLocales) {
+                Locale.setDefault(loc)
+
+                assertEquals("NM", AviationMath.distanceUnitLabel(SpeedUnit.KTS))
+                assertEquals("NM", AviationMath.distanceUnitLabel(SpeedUnit.MACH))
+                assertEquals("KM", AviationMath.distanceUnitLabel(SpeedUnit.KMH))
+                assertEquals("MI", AviationMath.distanceUnitLabel(SpeedUnit.MPH))
+
+                assertEquals(1.0, AviationMath.convertDistanceMeters(AviationMath.METERS_PER_NM, SpeedUnit.KTS), 1e-9)
+                assertEquals(1.0, AviationMath.convertDistanceMeters(AviationMath.METERS_PER_NM, SpeedUnit.MACH), 1e-9)
+                assertEquals(1.0, AviationMath.convertDistanceMeters(AviationMath.METERS_PER_KM, SpeedUnit.KMH), 1e-9)
+                assertEquals(1.0, AviationMath.convertDistanceMeters(AviationMath.METERS_PER_MI, SpeedUnit.MPH), 1e-9)
+                assertEquals(0.0, AviationMath.convertDistanceMeters(Double.NaN, SpeedUnit.KTS), 0.0)
+                assertEquals(0.0, AviationMath.convertDistanceMeters(Double.POSITIVE_INFINITY, SpeedUnit.KMH), 0.0)
+
+                assertEquals("125 NM", AviationMath.formatDistance(AviationMath.METERS_PER_NM * 125.4, SpeedUnit.KTS, decimals = 0))
+                assertEquals("125 NM", AviationMath.formatDistance(AviationMath.METERS_PER_NM * 125.4, SpeedUnit.MACH, decimals = 0))
+                assertEquals("233 KM", AviationMath.formatDistance(AviationMath.METERS_PER_KM * 232.6, SpeedUnit.KMH, decimals = 0))
+                assertEquals("144 MI", AviationMath.formatDistance(AviationMath.METERS_PER_MI * 144.2, SpeedUnit.MPH, decimals = 0))
+
+                val nmDec = AviationMath.formatDistance(AviationMath.METERS_PER_NM * 12.34, SpeedUnit.KTS, decimals = 1)
+                val machDec = AviationMath.formatDistance(AviationMath.METERS_PER_NM * 12.34, SpeedUnit.MACH, decimals = 1)
+                val kmDec = AviationMath.formatDistance(AviationMath.METERS_PER_KM * 45.67, SpeedUnit.KMH, decimals = 1)
+                val miDec = AviationMath.formatDistance(AviationMath.METERS_PER_MI * 89.12, SpeedUnit.MPH, decimals = 1)
+                assertEquals("12.3 NM", nmDec)
+                assertEquals("12.3 NM", machDec)
+                assertEquals("45.7 KM", kmDec)
+                assertEquals("89.1 MI", miDec)
+                assertFalse("Unexpected comma in $loc: $nmDec", nmDec.contains(','))
+                assertFalse("Unexpected comma in $loc: $kmDec", kmDec.contains(','))
+                assertFalse("Unexpected comma in $loc: $miDec", miDec.contains(','))
+
+                assertEquals("--- NM", AviationMath.formatDistance(Double.NaN, SpeedUnit.KTS))
+                assertEquals("--- KM", AviationMath.formatDistance(Double.POSITIVE_INFINITY, SpeedUnit.KMH))
+                assertEquals("--- MI", AviationMath.formatDistance(Double.NEGATIVE_INFINITY, SpeedUnit.MPH))
+            }
+        } finally {
+            Locale.setDefault(prev)
+        }
+    }
+
+    @Test
     fun mercatorRoundTripIsExact() {
         val lat = 28.5562
         val y = AviationMath.latToMercatorY(lat)

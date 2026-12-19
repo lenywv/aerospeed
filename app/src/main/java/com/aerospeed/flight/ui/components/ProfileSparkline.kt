@@ -1,22 +1,32 @@
 package com.aerospeed.flight.ui.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.AltUnit
 import com.aerospeed.flight.data.AviationMath
 import com.aerospeed.flight.data.ProfileSample
 import com.aerospeed.flight.data.SpeedUnit
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
+import com.aerospeed.flight.ui.theme.monoStyle
 import kotlin.math.max
 
 @Composable
@@ -24,16 +34,10 @@ fun ProfileSparkline(
     samples: List<ProfileSample>,
     modifier: Modifier = Modifier,
     altUnit: AltUnit = AltUnit.FT,
-    speedUnit: SpeedUnit = SpeedUnit.KTS
+    speedUnit: SpeedUnit = SpeedUnit.KTS,
+    emptyMessage: String = "Altitude & speed profile appears once GPS locks"
 ) {
     val colors = LocalCockpitColors.current
-    val emptyPaint = remember {
-        android.graphics.Paint().apply {
-            isAntiAlias = true
-            textAlign = android.graphics.Paint.Align.CENTER
-            typeface = android.graphics.Typeface.MONOSPACE
-        }
-    }
     val lblPaint = remember {
         android.graphics.Paint().apply {
             isAntiAlias = true
@@ -45,39 +49,33 @@ fun ProfileSparkline(
     val altFill = remember { Path() }
     val spdPath = remember { Path() }
 
-    Canvas(
+    Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(92.dp)
+            .height(92.dp),
+        contentAlignment = Alignment.Center
     ) {
-        val w = size.width
-        val h = size.height
-        val pad = 8.dp.toPx()
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            val pad = 8.dp.toPx()
 
-        drawRect(color = colors.bg)
+            drawRect(color = colors.bg)
 
-        // Subtle horizontal reference grid
-        for (i in 1..3) {
-            val y = (h / 4f) * i
-            drawLine(
-                color = colors.border.copy(alpha = 0.55f),
-                start = Offset(0f, y),
-                end = Offset(w, y),
-                strokeWidth = 1.dp.toPx()
-            )
-        }
+            // Subtle horizontal reference grid
+            for (i in 1..3) {
+                val y = (h / 4f) * i
+                drawLine(
+                    color = colors.border.copy(alpha = 0.55f),
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = 1.dp.toPx()
+                )
+            }
 
-        if (samples.size < 2) {
-            emptyPaint.textSize = 11.dp.toPx()
-            emptyPaint.color = colors.textMuted.toArgb()
-            drawContext.canvas.nativeCanvas.drawText(
-                "Altitude & speed profile appears once moving",
-                w / 2f,
-                h / 2f + 4.dp.toPx(),
-                emptyPaint
-            )
-            return@Canvas
-        }
+            if (samples.size < 2) {
+                return@Canvas
+            }
 
         var actualMaxAltM = 0.0
         var actualMaxSpdMs = 0.0
@@ -139,5 +137,16 @@ fun ProfileSparkline(
             13.dp.toPx(),
             lblPaint
         )
+        }
+        if (samples.size < 2) {
+            Text(
+                text = emptyMessage,
+                style = monoStyle(11.sp, FontWeight.Normal, colors.textMuted),
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
     }
 }

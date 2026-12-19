@@ -122,7 +122,14 @@ fun CockpitScreen(
                 val placeText = telemetry.nearestPlace?.let { p ->
                     val codePart = p.code?.let { " ($it)" } ?: ""
                     if (p.distanceNm < 8.0) "OVER ${p.name.uppercase()}$codePart"
-                    else "${p.distanceNm.roundToInt()} NM ${p.bearingFromPlace} OF ${p.name.uppercase()}$codePart"
+                    else {
+                        val distText = AviationMath.formatDistance(
+                            p.distanceNm * AviationMath.METERS_PER_NM,
+                            telemetry.speedUnit,
+                            decimals = 0
+                        )
+                        "$distText ${p.bearingFromPlace} OF ${p.name.uppercase()}$codePart"
+                    }
                 } ?: if (telemetry.hasFix) {
                     String.format(
                         Locale.US,
@@ -583,7 +590,7 @@ fun CockpitScreen(
                 } else "--:--"
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    SubMetric("REMAINING", "${(remRouteM / AviationMath.METERS_PER_NM).roundToInt()} NM")
+                    SubMetric("REMAINING", AviationMath.formatDistance(remRouteM, telemetry.speedUnit, decimals = 0))
                     SubMetric("TIME LEFT", timeLeftStr)
                     SubMetric("LOCAL ETA", arrivalClock)
                 }
@@ -645,7 +652,7 @@ fun CockpitScreen(
                         Column(horizontalAlignment = Alignment.End) {
                             Text("SESSION", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
                             Text(
-                                text = String.format(Locale.US, "%.1f NM", telemetry.totalDistanceM / AviationMath.METERS_PER_NM),
+                                text = AviationMath.formatDistance(telemetry.totalDistanceM, telemetry.speedUnit, decimals = 1),
                                 style = monoStyle(15.sp, FontWeight.ExtraBold, colors.green)
                             )
                             Text(

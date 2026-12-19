@@ -10,7 +10,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -34,7 +36,6 @@ import com.aerospeed.flight.data.*
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
-import kotlinx.coroutines.launch
 import kotlin.math.*
 
 /**
@@ -52,7 +53,6 @@ fun MapScreen(telemetry: TelemetryState) {
     val colors = LocalCockpitColors.current
     val mapStatus by TelemetryStore.maps.status.collectAsState()
     val tileRevision by TelemetryStore.maps.tileRevision.collectAsState()
-    val scope = rememberCoroutineScope()
 
     var layerMode by remember { mutableStateOf(MapLayerMode.VECTOR) }
     var showTerminator by remember { mutableStateOf(true) }
@@ -418,7 +418,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         .background(colors.surface.copy(alpha = 0.92f))
                         .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
                         .clickable {
-                            TelemetryStore.maps.refreshStatus()
+                            TelemetryStore.maps.refreshStatusAsync()
                             showDownloadSheet = true
                         }
                         .padding(horizontal = 10.dp),
@@ -497,6 +497,7 @@ fun MapScreen(telemetry: TelemetryState) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -537,7 +538,7 @@ fun MapScreen(telemetry: TelemetryState) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { scope.launch { TelemetryStore.maps.downloadHdWorldVectorPack() } },
+                            onClick = { TelemetryStore.maps.startHdWorldVectorDownload() },
                             enabled = !mapStatus.isDownloading,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
@@ -549,7 +550,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         }
                         if (mapStatus.hasHdVectorPack) {
                             OutlinedButton(
-                                onClick = { scope.launch { TelemetryStore.maps.clearHdVectorPack() } },
+                                onClick = { TelemetryStore.maps.clearHdVectorPackAsync() },
                                 enabled = !mapStatus.isDownloading
                             ) {
                                 Text("CLEAR", style = monoStyle(11.sp, FontWeight.Bold, colors.red))
@@ -570,7 +571,7 @@ fun MapScreen(telemetry: TelemetryState) {
                             Text("Route Corridor Tile Pack (Z3–Z7)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text(
                                 if (hasRoute) "Download Dark or Satellite tiles along ${telemetry.depAirport!!.code} → ${telemetry.arrAirport!!.code}"
-                                else "Set a From & To route in Cockpit or Flights first",
+                                else "Set a From & To route in Cockpit first",
                                 fontSize = 11.sp,
                                 color = colors.textMuted
                             )
@@ -586,11 +587,9 @@ fun MapScreen(telemetry: TelemetryState) {
                             onClick = {
                                 if (hasRoute) {
                                     layerMode = MapLayerMode.DARK_TILES
-                                    scope.launch {
-                                        TelemetryStore.maps.downloadRouteCorridorTiles(
-                                            telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.DARK_TILES
-                                        )
-                                    }
+                                    TelemetryStore.maps.startRouteCorridorDownload(
+                                        telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.DARK_TILES
+                                    )
                                 }
                             },
                             enabled = hasRoute && !mapStatus.isDownloading,
@@ -603,11 +602,9 @@ fun MapScreen(telemetry: TelemetryState) {
                             onClick = {
                                 if (hasRoute) {
                                     layerMode = MapLayerMode.SATELLITE
-                                    scope.launch {
-                                        TelemetryStore.maps.downloadRouteCorridorTiles(
-                                            telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.SATELLITE
-                                        )
-                                    }
+                                    TelemetryStore.maps.startRouteCorridorDownload(
+                                        telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.SATELLITE
+                                    )
                                 }
                             },
                             enabled = hasRoute && !mapStatus.isDownloading,
@@ -618,7 +615,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         }
                         if (mapStatus.cachedTileCount > 0) {
                             OutlinedButton(
-                                onClick = { scope.launch { TelemetryStore.maps.clearTileCache() } },
+                                onClick = { TelemetryStore.maps.clearTileCacheAsync() },
                                 enabled = !mapStatus.isDownloading,
                                 contentPadding = PaddingValues(horizontal = 10.dp)
                             ) {

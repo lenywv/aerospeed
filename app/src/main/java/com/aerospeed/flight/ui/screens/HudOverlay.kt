@@ -1,5 +1,9 @@
 package com.aerospeed.flight.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,24 +17,54 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.aerospeed.flight.data.*
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.monoStyle
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Pure-Black OLED Window HUD:
  * - Supports Vertical Flip (phone flat on window ledge), Horizontal Mirror, and Normal modes
  * - Tap anywhere to fade/toggle controls so no bright UI spoils night reflection
+ * - Uses immersive system bars and responsive sizing across portrait, landscape, and foldables
  */
 @Composable
 fun HudOverlay(telemetry: TelemetryState) {
     var controlsVisible by remember { mutableStateOf(true) }
+    val view = LocalView.current
+    val context = LocalContext.current
+
+    BackHandler { TelemetryStore.setHudOpen(false) }
+
+    DisposableEffect(view) {
+        val window = context.findActivity()?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        val previousBehavior = controller?.systemBarsBehavior
+        controller?.let {
+            it.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            it.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            controller?.let {
+                if (previousBehavior != null) {
+                    it.systemBarsBehavior = previousBehavior
+                }
+                it.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
 
     val primaryColor = when (telemetry.hudColor) {
         HudColor.GREEN -> Color(0xFF00FF88)
@@ -63,7 +97,7 @@ fun HudOverlay(telemetry: TelemetryState) {
         } else null
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
@@ -71,9 +105,21 @@ fun HudOverlay(telemetry: TelemetryState) {
                 indication = null,
                 interactionSource = remember { MutableInteractionSource() }
             ) { controlsVisible = !controlsVisible }
-            .systemBarsPadding()
-            .padding(20.dp)
+            .displayCutoutPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp)
     ) {
+        val isCompactHeight = maxHeight < 430.dp
+        val statCount = if (etaStr != null) 4 else 3
+        val speedFontSp = min(maxWidth.value * 0.24f, maxHeight.value * 0.34f).coerceIn(56f, 152f).sp
+        val unitFontSp = (speedFontSp.value * 0.23f).coerceIn(14f, 34f).sp
+        val statValueSp = min(
+            maxWidth.value * (if (statCount == 4) 0.041f else 0.052f),
+            maxHeight.value * 0.072f
+        ).coerceIn(13f, 30f).sp
+        val statLabelSp = (statValueSp.value * 0.45f).coerceIn(9f, 13f).sp
+        val sectionGap = if (isCompactHeight) 14.dp else 28.dp
+        val speedTrackingSp = (-speedFontSp.value * 0.038f).sp
+
         // Mirrored OLED Telemetry
         Column(
             modifier = Modifier
@@ -84,28 +130,32 @@ fun HudOverlay(telemetry: TelemetryState) {
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(
                     text = speedStr,
-                    style = monoStyle(104.sp, FontWeight.Black, primaryColor),
-                    letterSpacing = (-4).sp
+                    style = monoStyle(speedFontSp, FontWeight.Black, primaryColor),
+                    letterSpacing = speedTrackingSp,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 Spacer(modifier = Modifier.width(10.dp))
                 Text(
                     text = telemetry.speedUnit.label,
-                    style = monoStyle(24.sp, FontWeight.ExtraBold, subColor),
-                    modifier = Modifier.padding(bottom = 16.dp)
+                    style = monoStyle(unitFontSp, FontWeight.ExtraBold, subColor),
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(bottom = (speedFontSp.value * 0.14f).dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(28.dp))
+            Spacer(modifier = Modifier.height(sectionGap))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
-                HudStat("ALTITUDE", altFull, primaryColor, subColor)
-                HudStat("TRACK", trkStr, primaryColor, subColor)
-                HudStat("VSI", vsiStr, primaryColor, subColor)
+                HudStat("ALTITUDE", altFull, primaryColor, subColor, statLabelSp, statValueSp)
+                HudStat("TRACK", trkStr, primaryColor, subColor, statLabelSp, statValueSp)
+                HudStat("VSI", vsiStr, primaryColor, subColor, statLabelSp, statValueSp)
                 if (etaStr != null) {
-                    HudStat("TIME LEFT", etaStr, primaryColor, subColor)
+                    HudStat("TIME LEFT", etaStr, primaryColor, subColor, statLabelSp, statValueSp)
                 }
             }
         }
@@ -130,11 +180,29 @@ fun HudOverlay(telemetry: TelemetryState) {
 }
 
 @Composable
-private fun HudStat(label: String, value: String, color: Color, subColor: Color) {
+private fun HudStat(
+    label: String,
+    value: String,
+    color: Color,
+    subColor: Color,
+    labelSize: TextUnit,
+    valueSize: TextUnit
+) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(label, style = monoStyle(10.sp, FontWeight.Bold, subColor), letterSpacing = 1.sp)
+        Text(
+            label,
+            style = monoStyle(labelSize, FontWeight.Bold, subColor),
+            letterSpacing = 1.sp,
+            maxLines = 1,
+            softWrap = false
+        )
         Spacer(modifier = Modifier.height(4.dp))
-        Text(value, style = monoStyle(22.sp, FontWeight.ExtraBold, color))
+        Text(
+            value,
+            style = monoStyle(valueSize, FontWeight.ExtraBold, color),
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 
@@ -150,4 +218,10 @@ private fun HudPill(label: String, color: Color, onClick: () -> Unit) {
     ) {
         Text(label, style = monoStyle(10.sp, FontWeight.ExtraBold, color))
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

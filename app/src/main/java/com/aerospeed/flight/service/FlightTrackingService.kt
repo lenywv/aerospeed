@@ -48,6 +48,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         const val NOTIF_ID = 3001
 
         const val ACTION_START = "com.aerospeed.action.START"
+        const val ACTION_UI_FOREGROUND = "com.aerospeed.action.UI_FOREGROUND"
+        const val ACTION_UI_BACKGROUND = "com.aerospeed.action.UI_BACKGROUND"
         const val ACTION_RESTART_GPS = "com.aerospeed.action.RESTART_GPS"
         const val ACTION_TOGGLE_RECORD = "com.aerospeed.action.TOGGLE_RECORD"
         const val ACTION_START_SIM = "com.aerospeed.action.START_SIM"
@@ -55,7 +57,20 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         const val ACTION_RESET = "com.aerospeed.action.RESET"
         const val ACTION_STOP_SERVICE = "com.aerospeed.action.STOP_SERVICE"
 
+        private const val IDLE_BG_STOP_MS = 15_000L
+
+        @Volatile var isServiceRunning: Boolean = false
+            private set
+
         fun sendAction(context: Context, action: String) {
+            if (action == ACTION_STOP_SERVICE && !isServiceRunning) {
+                TelemetryStore.userStoppedService = true
+                TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "TRACKING STOPPED") }
+                return
+            }
+            if ((action == ACTION_UI_FOREGROUND || action == ACTION_UI_BACKGROUND) && !isServiceRunning) {
+                return
+            }
             val intent = Intent(context, FlightTrackingService::class.java).apply { this.action = action }
             try {
                 // Start as normal service from foreground UI so Android 12-17 never throws
@@ -63,10 +78,30 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 // (e.g., running Demo Sim). The service promotes itself to FGS when permitted.
                 context.startService(intent)
             } catch (_: Exception) {
-                runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val hasFine = ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                    hasFine &&
+                    action != ACTION_UI_FOREGROUND &&
+                    action != ACTION_UI_BACKGROUND &&
+                    action != ACTION_STOP_SERVICE
+                ) {
+                    runCatching {
                         context.startForegroundService(intent)
+                    }.onFailure { err ->
+                        DiagnosticsLogger.log(
+                            "SVC",
+                            "startForegroundService failed action=$action: ${err::class.java.simpleName}: ${err.message}"
+                        )
                     }
+                } else {
+                    DiagnosticsLogger.logThrottled(
+                        "svc_start_skip",
+                        10_000L,
+                        "SVC",
+                        "startService fallback skipped action=$action hasFine=$hasFine"
+                    )
                 }
             }
         }
@@ -81,6 +116,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var accelSensor: Sensor? = null
 
     @Volatile private var foregroundActive = false
+    @Volatile private var isStopping = false
+    private var initializedRuntime = false
+    private var pressureRegistered = false
+    private var accelRegistered = false
     private var locationUpdatesRegistered = false
     private var gnssRegistered = false
     private var gnssCallback: GnssStatus.Callback? = null
@@ -127,12 +166,15 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     // Jobs
     private var timerJob: Job? = null
     private var simJob: Job? = null
+    private var idleBgStopJob: Job? = null
     private var simAppliedDefaultRoute = false
     private var preSimDepAirport: Airport? = null
     private var preSimArrAirport: Airport? = null
 
     override fun onCreate() {
         super.onCreate()
+        isServiceRunning = true
+        isStopping = false
         DiagnosticsLogger.init(this)
         TelemetryStore.init(this)
         locationManager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
@@ -147,31 +189,133 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         TelemetryStore.updateSensors { it.copy(hasBarometer = pressureSensor != null) }
 
         createNotificationChannel()
+    }
+
+    private fun ensureRuntimeStarted() {
+        if (initializedRuntime) {
+            promoteToForegroundIfPermitted("Standby — Ready for GPS")
+            return
+        }
+        initializedRuntime = true
         promoteToForegroundIfPermitted("Standby — Ready for GPS")
-        registerSensors()
+        registerPressureSensor()
+        registerAccelSensor()
         startGpsAndGnss()
         startHousekeepingTimer()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        DiagnosticsLogger.log("SVC", "onStartCommand action=${intent?.action ?: "null"} startId=$startId")
-        if (intent?.action == ACTION_STOP_SERVICE) {
-            stopTrackingService("action_stop")
+        val action = intent?.action
+        DiagnosticsLogger.log("SVC", "onStartCommand action=${action ?: "null"} startId=$startId")
+        when (action) {
+            ACTION_STOP_SERVICE -> {
+                stopTrackingService("action_stop")
+                return START_NOT_STICKY
+            }
+            ACTION_UI_BACKGROUND -> {
+                if (!initializedRuntime || isStopping) {
+                    isServiceRunning = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                handleUiBackground()
+                return START_NOT_STICKY
+            }
+            ACTION_UI_FOREGROUND -> {
+                if (!initializedRuntime || isStopping) {
+                    isServiceRunning = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                handleUiForeground()
+                return START_NOT_STICKY
+            }
+            ACTION_RESET -> {
+                if (!initializedRuntime && TelemetryStore.userStoppedService) {
+                    TelemetryStore.resetCurrentSession()
+                    isServiceRunning = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                ensureRuntimeStarted()
+                resetSession()
+                return START_NOT_STICKY
+            }
+        }
+
+        if (action == ACTION_RESTART_GPS || action == ACTION_TOGGLE_RECORD || action == ACTION_START_SIM) {
+            TelemetryStore.userStoppedService = false
+        }
+        if (action == ACTION_START && TelemetryStore.userStoppedService) {
+            if (!initializedRuntime) {
+                isServiceRunning = false
+                stopSelf()
+            }
             return START_NOT_STICKY
         }
-        promoteToForegroundIfPermitted("Standby — Ready for GPS")
-        when (intent?.action) {
-            ACTION_START -> startGpsAndGnss()
-            ACTION_RESTART_GPS -> restartGpsAndGnss()
+
+        ensureRuntimeStarted()
+        when (action) {
+            ACTION_START, null -> {
+                if (TelemetryStore.isUiInForeground) {
+                    cancelIdleBgStop()
+                    registerAccelSensor()
+                } else {
+                    scheduleIdleBgStopIfNeeded()
+                }
+                startGpsAndGnss()
+            }
+            ACTION_RESTART_GPS -> {
+                if (TelemetryStore.isUiInForeground) {
+                    cancelIdleBgStop()
+                    registerAccelSensor()
+                } else {
+                    scheduleIdleBgStopIfNeeded()
+                }
+                restartGpsAndGnss()
+            }
             ACTION_TOGGLE_RECORD -> toggleRecording()
             ACTION_START_SIM -> startSimulator()
             ACTION_STOP_SIM -> stopSimulator()
-            ACTION_RESET -> resetSession()
-            null -> {
-                startGpsAndGnss()
-            }
         }
         return START_NOT_STICKY
+    }
+
+    private fun handleUiForeground() {
+        TelemetryStore.isUiInForeground = true
+        cancelIdleBgStop()
+        registerAccelSensor()
+    }
+
+    private fun handleUiBackground() {
+        TelemetryStore.isUiInForeground = false
+        unregisterAccelSensor()
+        scheduleIdleBgStopIfNeeded()
+    }
+
+    private fun cancelIdleBgStop() {
+        idleBgStopJob?.cancel()
+        idleBgStopJob = null
+    }
+
+    private fun scheduleIdleBgStopIfNeeded() {
+        if (isStopping || TelemetryStore.isUiInForeground) return
+        val cur = TelemetryStore.telemetry.value
+        if (cur.isRecording || cur.isSimulating) {
+            cancelIdleBgStop()
+            return
+        }
+        if (idleBgStopJob?.isActive == true) return
+        DiagnosticsLogger.log("SVC", "Scheduling idle background stop in ${IDLE_BG_STOP_MS / 1000L}s")
+        idleBgStopJob = serviceScope.launch {
+            delay(IDLE_BG_STOP_MS)
+            withContext(Dispatchers.Main) {
+                val latest = TelemetryStore.telemetry.value
+                if (!isStopping && !TelemetryStore.isUiInForeground && !latest.isRecording && !latest.isSimulating) {
+                    stopTrackingService("idle_background")
+                }
+            }
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -183,6 +327,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     }
 
     private fun stopTrackingService(reason: String) {
+        if (isStopping) return
+        isStopping = true
+        isServiceRunning = false
+        cancelIdleBgStop()
+        if (reason == "action_stop") {
+            TelemetryStore.userStoppedService = true
+        }
         DiagnosticsLogger.log("SVC", "Stopping service reason=$reason")
         stopSimulator(resetAfter = false)
         TelemetryStore.flushPendingPointsBlocking()
@@ -199,6 +350,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     override fun onDestroy() {
         DiagnosticsLogger.log("SVC", "onDestroy fg=$foregroundActive")
+        isServiceRunning = false
+        isStopping = true
+        cancelIdleBgStop()
         stopSimulator(resetAfter = false)
         timerJob?.cancel()
         serviceScope.cancel()
@@ -213,16 +367,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val hasFine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        val hasCoarse = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !(hasFine || hasCoarse)) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasFine) {
             DiagnosticsLogger.logThrottled(
                 "fgs_skip_perm",
                 30_000L,
                 "SVC",
-                "FGS promote skipped: missing location permission"
+                "FGS promote skipped: missing ACCESS_FINE_LOCATION"
             )
             return false
         }
@@ -237,6 +388,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             foregroundActive = true
             DiagnosticsLogger.log("SVC", "Promoted to location foreground service")
             true
+        } catch (e: SecurityException) {
+            DiagnosticsLogger.log("SVC", "FGS promote SecurityException: ${e.message}")
+            false
         } catch (e: Exception) {
             DiagnosticsLogger.log("SVC", "FGS promote failed: ${e::class.java.simpleName}: ${e.message}")
             false
@@ -308,17 +462,36 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
     }
 
-    private fun registerSensors() {
+    private fun registerPressureSensor() {
+        if (pressureRegistered || isStopping) return
         pressureSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+            if (sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)) {
+                pressureRegistered = true
+            }
         }
+    }
+
+    private fun registerAccelSensor() {
+        if (accelRegistered || !TelemetryStore.isUiInForeground || isStopping) return
         accelSensor?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            if (sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)) {
+                accelRegistered = true
+            }
         }
+    }
+
+    private fun unregisterAccelSensor() {
+        if (!accelRegistered) return
+        accelSensor?.let { sensorManager.unregisterListener(this, it) }
+        accelRegistered = false
+        lastAccelTsNs = 0L
     }
 
     private fun unregisterSensors() {
         sensorManager.unregisterListener(this)
+        pressureRegistered = false
+        accelRegistered = false
+        lastAccelTsNs = 0L
     }
 
     private fun clearTrackingAnchors() {
@@ -550,6 +723,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             lowSpeedGroundCount = 0
             val id = TelemetryStore.ensureActiveFlightId(cur.isSimulating)
             if (id > 0L) {
+                cancelIdleBgStop()
                 TelemetryStore.setRecordingState(true)
                 DiagnosticsLogger.log("FLIGHT", "Recording started flightId=$id isSim=${cur.isSimulating}")
             } else {
@@ -560,16 +734,20 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             TelemetryStore.setRecordingState(false)
             TelemetryStore.flushPendingPoints()
             DiagnosticsLogger.log("FLIGHT", "Recording paused flightId=${cur.activeFlightId} pts=${cur.recordedPointCount}")
+            scheduleIdleBgStopIfNeeded()
         }
         updateNotificationIfDue(force = true)
     }
 
-    private fun resetSession() {
+    private fun resetSession(scheduleIdleStop: Boolean = true) {
         DiagnosticsLogger.log("FLIGHT", "Session reset requested prevFlightId=${TelemetryStore.telemetry.value.activeFlightId}")
         userPausedRecording = false
         lowSpeedGroundCount = 0
         clearTrackingAnchors()
         TelemetryStore.resetCurrentSession()
+        if (scheduleIdleStop) {
+            scheduleIdleBgStopIfNeeded()
+        }
         updateNotificationIfDue(force = true)
     }
 
@@ -954,6 +1132,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         if (!isRecording && !isSim && !userPausedRecording && speedKts > 75.0) {
             val id = TelemetryStore.ensureActiveFlightId(false)
             if (id > 0L) {
+                cancelIdleBgStop()
                 TelemetryStore.setRecordingState(true)
                 isRecording = true
                 DiagnosticsLogger.log("FLIGHT", "Auto-started recording (>75 kts) flightId=$id spd=${speedKts.roundToInt()}kts")
@@ -1080,10 +1259,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     // --- Realistic Built-in Jet Demo Simulator ---
     private fun startSimulator() {
+        cancelIdleBgStop()
         stopSimulator(resetAfter = false)
         // Flush any existing real flight safely first so we never destroy user's recorded data!
         TelemetryStore.flushPendingPoints()
-        resetSession()
+        resetSession(scheduleIdleStop = false)
         DiagnosticsLogger.log("SIM", "Demo simulator started")
 
         val cur = TelemetryStore.telemetry.value
@@ -1240,6 +1420,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 )
             }
             updateNotificationIfDue(force = true)
+            scheduleIdleBgStopIfNeeded()
         }
     }
 

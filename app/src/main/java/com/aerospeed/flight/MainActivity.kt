@@ -1,11 +1,16 @@
 package com.aerospeed.flight
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,34 +25,61 @@ import com.aerospeed.flight.ui.theme.AeroSpeedTheme
 class MainActivity : ComponentActivity() {
 
     private var hasLocationPermission by mutableStateOf(false)
+    private var locationPermanentlyDenied by mutableStateOf(false)
+    private var hasNotificationPermission by mutableStateOf(true)
+    private var notificationPermanentlyDenied by mutableStateOf(false)
+    private var notificationBannerDismissed by mutableStateOf(false)
+    private var sentStartInCurrentOnStart = false
     private var lastLoggedPermSnapshot: String? = null
 
-    private val permissionLauncher = registerForActivityResult(
+    private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        TelemetryStore.markLocationPermissionRequested()
         hasLocationPermission = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-        logPermissionState("perm_result")
+            hasFineLocationPermission()
+        updateLocationPermanentlyDenied()
+        logPermissionState("loc_perm_result")
         if (hasLocationPermission) {
+            TelemetryStore.userStoppedService = false
             FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
+            sentStartInCurrentOnStart = true
+            maybeRequestNotificationPermission()
         }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        TelemetryStore.markNotificationPermissionRequested()
+        hasNotificationPermission = granted || hasNotificationPermissionGranted()
+        updateNotificationPermanentlyDenied()
+        logPermissionState("notif_perm_result")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
         DiagnosticsLogger.init(applicationContext)
         TelemetryStore.init(applicationContext)
 
-        hasLocationPermission = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
+        hasLocationPermission = hasFineLocationPermission()
+        hasNotificationPermission = hasNotificationPermissionGranted()
+        updateLocationPermanentlyDenied()
+        updateNotificationPermanentlyDenied()
         logPermissionState("onCreate")
 
-        if (hasLocationPermission) {
-            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
-        } else {
-            requestNeededPermissions()
+        if (savedInstanceState == null) {
+            if (!hasLocationPermission) {
+                if (!locationPermanentlyDenied) {
+                    requestLocationPermissions()
+                }
+            } else {
+                maybeRequestNotificationPermission()
+            }
         }
 
         setContent {
@@ -73,28 +105,107 @@ class MainActivity : ComponentActivity() {
                 AeroSpeedRoot(
                     telemetry = telemetry,
                     hasLocationPermission = hasLocationPermission,
-                    onRequestLocationPermission = { requestNeededPermissions() }
+                    locationPermanentlyDenied = locationPermanentlyDenied,
+                    showNotificationSettingsBanner = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !hasNotificationPermission &&
+                        notificationPermanentlyDenied &&
+                        !notificationBannerDismissed,
+                    onRequestLocationPermission = {
+                        if (locationPermanentlyDenied) openAppSettings() else requestLocationPermissions()
+                    },
+                    onOpenAppSettings = { openAppSettings() },
+                    onDismissNotificationBanner = { notificationBannerDismissed = true }
                 )
             }
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        TelemetryStore.isUiInForeground = true
+        sentStartInCurrentOnStart = false
+        val fineGranted = hasFineLocationPermission()
+        val newlyGrantedFine = fineGranted && !hasLocationPermission
+        hasLocationPermission = fineGranted
+        if (newlyGrantedFine) {
+            TelemetryStore.userStoppedService = false
+            maybeRequestNotificationPermission()
+        }
+        if (FlightTrackingService.isServiceRunning) {
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_UI_FOREGROUND)
+        } else if (fineGranted && !TelemetryStore.userStoppedService) {
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
+            sentStartInCurrentOnStart = true
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        val fineGranted = ContextCompat.checkSelfPermission(
+        val fineGranted = hasFineLocationPermission()
+        val newlyGrantedFine = fineGranted && !hasLocationPermission
+        hasLocationPermission = fineGranted
+        hasNotificationPermission = hasNotificationPermissionGranted()
+        updateLocationPermanentlyDenied()
+        updateNotificationPermanentlyDenied()
+        logPermissionState("onResume", onlyOnChange = true)
+        if (newlyGrantedFine) {
+            TelemetryStore.userStoppedService = false
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
+            sentStartInCurrentOnStart = true
+            maybeRequestNotificationPermission()
+        } else if (fineGranted &&
+            !TelemetryStore.userStoppedService &&
+            !FlightTrackingService.isServiceRunning &&
+            !sentStartInCurrentOnStart
+        ) {
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
+            sentStartInCurrentOnStart = true
+        }
+    }
+
+    override fun onStop() {
+        sentStartInCurrentOnStart = false
+        if (!isChangingConfigurations) {
+            TelemetryStore.isUiInForeground = false
+            if (FlightTrackingService.isServiceRunning) {
+                FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_UI_BACKGROUND)
+            }
+        }
+        super.onStop()
+    }
+
+    private fun hasFineLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        hasLocationPermission = fineGranted
-        logPermissionState("onResume", onlyOnChange = true)
-        if (fineGranted) {
-            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
+
+    private fun hasNotificationPermissionGranted(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+    private fun updateLocationPermanentlyDenied() {
+        locationPermanentlyDenied = !hasLocationPermission &&
+            TelemetryStore.wasLocationPermissionRequested() &&
+            !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+    private fun updateNotificationPermanentlyDenied() {
+        notificationPermanentlyDenied = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            !hasNotificationPermission &&
+                TelemetryStore.wasNotificationPermissionRequested() &&
+                !shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            false
         }
     }
 
     private fun logPermissionState(source: String, onlyOnChange: Boolean = false) {
-        val fine = ContextCompat.checkSelfPermission(
-            this, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
+        val fine = hasFineLocationPermission()
         val coarse = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -103,11 +214,7 @@ class MainActivity : ComponentActivity() {
                 this, Manifest.permission.ACCESS_BACKGROUND_LOCATION
             ) == PackageManager.PERMISSION_GRANTED
         } else true
-        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ContextCompat.checkSelfPermission(
-                this, Manifest.permission.POST_NOTIFICATIONS
-            ) == PackageManager.PERMISSION_GRANTED
-        } else true
+        val notif = hasNotificationPermissionGranted()
         val snapshot = "fine=$fine coarse=$coarse bg=$bg notif=$notif"
         if (!onlyOnChange || snapshot != lastLoggedPermSnapshot) {
             lastLoggedPermSnapshot = snapshot
@@ -115,14 +222,31 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestNeededPermissions() {
-        val perms = mutableListOf(
-            Manifest.permission.ACCESS_FINE_LOCATION,
-            Manifest.permission.ACCESS_COARSE_LOCATION
+    private fun requestLocationPermissions() {
+        locationPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            perms.add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (hasNotificationPermissionGranted()) return
+        if (TelemetryStore.wasNotificationPermissionRequested()) return
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private fun openAppSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null)
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        permissionLauncher.launch(perms.toTypedArray())
+        runCatching { startActivity(intent) }.onFailure { err ->
+            DiagnosticsLogger.log("PERM", "Failed to open app settings: ${err.message}")
+        }
     }
 }

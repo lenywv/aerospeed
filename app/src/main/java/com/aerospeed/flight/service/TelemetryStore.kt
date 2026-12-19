@@ -24,6 +24,8 @@ object TelemetryStore {
     private const val PREFS_NAME = "aerospeed_prefs_v3"
     private const val KEY_LAST_RESET_MS = "last_explicit_reset_ms"
     private const val KEY_WAS_RECORDING = "was_recording_active"
+    private const val KEY_LOC_PERM_REQUESTED = "loc_permission_requested"
+    private const val KEY_NOTIF_PERM_REQUESTED = "notif_permission_requested"
     private const val RESUME_WINDOW_MS = 30L * 60_000L
 
     private val scopeErrorHandler = CoroutineExceptionHandler { _, throwable ->
@@ -40,6 +42,8 @@ object TelemetryStore {
     private lateinit var prefs: SharedPreferences
 
     @Volatile private var initialized = false
+    @Volatile var isUiInForeground: Boolean = false
+    @Volatile var userStoppedService: Boolean = false
 
     private val _telemetry = MutableStateFlow(TelemetryState())
     val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
@@ -269,6 +273,20 @@ object TelemetryStore {
             prefs.edit().putBoolean(KEY_WAS_RECORDING, recording).apply()
         }
         _telemetry.update { it.copy(isRecording = recording) }
+    }
+
+    fun wasLocationPermissionRequested(): Boolean =
+        initialized && prefs.getBoolean(KEY_LOC_PERM_REQUESTED, false)
+
+    fun markLocationPermissionRequested() {
+        if (initialized) prefs.edit().putBoolean(KEY_LOC_PERM_REQUESTED, true).apply()
+    }
+
+    fun wasNotificationPermissionRequested(): Boolean =
+        initialized && prefs.getBoolean(KEY_NOTIF_PERM_REQUESTED, false)
+
+    fun markNotificationPermissionRequested() {
+        if (initialized) prefs.edit().putBoolean(KEY_NOTIF_PERM_REQUESTED, true).apply()
     }
 
     fun ensureActiveFlightId(isSimulated: Boolean): Long {

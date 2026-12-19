@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,27 +39,38 @@ private enum class AeroTab(val label: String, val icon: ImageVector) {
 fun AeroSpeedRoot(
     telemetry: TelemetryState,
     hasLocationPermission: Boolean,
-    onRequestLocationPermission: () -> Unit
+    locationPermanentlyDenied: Boolean = false,
+    showNotificationSettingsBanner: Boolean = false,
+    onRequestLocationPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit = {},
+    onDismissNotificationBanner: () -> Unit = {}
 ) {
     val colors = LocalCockpitColors.current
-    var activeTab by remember { mutableStateOf(AeroTab.COCKPIT) }
+    var activeTabName by rememberSaveable { mutableStateOf(AeroTab.COCKPIT.name) }
+    val activeTab = remember(activeTabName) {
+        AeroTab.entries.firstOrNull { it.name == activeTabName } ?: AeroTab.COCKPIT
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
         Scaffold(
             containerColor = colors.bg,
+            contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout),
             topBar = {
                 CockpitTopBar(telemetry = telemetry)
             },
             bottomBar = {
                 NavigationBar(
                     containerColor = colors.surface,
-                    tonalElevation = 0.dp
+                    tonalElevation = 0.dp,
+                    windowInsets = WindowInsets.navigationBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
                 ) {
                     AeroTab.entries.forEach { tab ->
                         val selected = activeTab == tab
                         NavigationBarItem(
                             selected = selected,
-                            onClick = { activeTab = tab },
+                            onClick = { activeTabName = tab.name },
                             icon = {
                                 Icon(
                                     tab.icon,
@@ -111,7 +123,44 @@ fun AeroSpeedRoot(
                             colors = ButtonDefaults.buttonColors(containerColor = colors.amber, contentColor = Color.Black),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
-                            Text("ALLOW GPS", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                            Text(
+                                if (locationPermanentlyDenied) "SETTINGS" else "ALLOW GPS",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold)
+                            )
+                        }
+                    }
+                } else if (showNotificationSettingsBanner && !telemetry.isSimulating) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.surfaceAlt)
+                            .border(1.dp, colors.border)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Notifications are disabled for background flight status.",
+                            fontSize = 11.sp,
+                            color = colors.textMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onOpenAppSettings,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text("SETTINGS", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent))
+                        }
+                        IconButton(
+                            onClick = onDismissNotificationBanner,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Dismiss notification banner",
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
                     }
                 }
@@ -143,7 +192,11 @@ private fun CockpitTopBar(telemetry: TelemetryState) {
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.surface)
-            .statusBarsPadding()
+            .windowInsetsPadding(
+                WindowInsets.statusBars
+                    .union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+            )
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween

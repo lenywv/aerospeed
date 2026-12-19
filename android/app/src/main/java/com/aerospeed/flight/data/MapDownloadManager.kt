@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,7 +14,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Collections
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -40,8 +44,14 @@ class MapDownloadManager(
     private val _status = MutableStateFlow(MapPackStatus())
     val status: StateFlow<MapPackStatus> = _status.asStateFlow()
 
-    // Fast in-memory LRU cache for offline tile Bitmaps (zero network calls during rendering!)
+    // Fast in-memory LRU cache for offline tile Bitmaps (zero disk I/O on UI thread!)
+    private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tileMemCache = object : LruCache<String, Bitmap>(96) {}
+    private val inFlightDecodes = Collections.synchronizedSet(HashSet<String>())
+    private val missingTiles = Collections.synchronizedSet(HashSet<String>())
+
+    private val _tileRevision = MutableStateFlow(0)
+    val tileRevision: StateFlow<Int> = _tileRevision.asStateFlow()
 
     companion object {
         private const val NE_BASE = "https://raw.githubusercontent.com/martynafford/natural-earth-geojson/master/50m"
@@ -222,6 +232,7 @@ class MapDownloadManager(
                     if (bytes != null && bytes.size > 100) {
                         file.parentFile?.mkdirs()
                         file.writeBytes(bytes)
+                        missingTiles.remove("$layerKey/$z/$x/$y")
                         ok++
                     }
                 } catch (_: Exception) {
@@ -255,20 +266,45 @@ class MapDownloadManager(
         tilesDir.deleteRecursively()
         tilesDir.mkdirs()
         tileMemCache.evictAll()
+        missingTiles.clear()
+        _tileRevision.update { it + 1 }
         _status.update { it.copy(lastMessage = "Cleared cached map tiles.") }
         refreshStatus()
     }
 
+    /** Non-blocking tile lookup safe to call from Compose Canvas. Decodes off the UI thread. */
     fun getCachedTileBitmap(layer: MapLayerMode, z: Int, x: Int, y: Int): Bitmap? {
         val layerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
         val memKey = "$layerKey/$z/$x/$y"
         tileMemCache.get(memKey)?.let { return it }
+        if (missingTiles.contains(memKey)) return null
 
-        val file = tileFile(layerKey, z, x, y)
-        if (!file.exists()) return null
-        val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
-        tileMemCache.put(memKey, bmp)
-        return bmp
+        if (inFlightDecodes.add(memKey)) {
+            decodeScope.launch {
+                try {
+                    val file = tileFile(layerKey, z, x, y)
+                    if (!file.exists()) {
+                        missingTiles.add(memKey)
+                    } else {
+                        val opts = BitmapFactory.Options().apply {
+                            inPreferredConfig = Bitmap.Config.RGB_565
+                        }
+                        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+                        if (bmp != null) {
+                            tileMemCache.put(memKey, bmp)
+                            _tileRevision.update { it + 1 }
+                        } else {
+                            missingTiles.add(memKey)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Guard against corrupt tile files or OOM
+                } finally {
+                    inFlightDecodes.remove(memKey)
+                }
+            }
+        }
+        return null
     }
 
     private fun tileFile(layerKey: String, z: Int, x: Int, y: Int): File {

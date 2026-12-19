@@ -177,12 +177,14 @@ object TelemetryStore {
     }
 
     fun ensureActiveFlightId(isSimulated: Boolean): Long {
-        val cur = _telemetry.value
-        cur.activeFlightId?.let { return it }
-        val newId = db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
-        _telemetry.update { it.copy(activeFlightId = newId) }
-        refreshSavedFlights()
-        return newId
+        synchronized(this) {
+            val cur = _telemetry.value
+            cur.activeFlightId?.let { return it }
+            val newId = db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
+            _telemetry.update { it.copy(activeFlightId = newId) }
+            refreshSavedFlights()
+            return newId
+        }
     }
 
     fun queueRecordedPoint(point: TrackPoint, forceFlush: Boolean = false) {
@@ -206,6 +208,37 @@ object TelemetryStore {
         }
         lastDbFlushMs = System.currentTimeMillis()
         scope.launch {
+            runCatching {
+                db.appendPointsAndUpdateFlight(
+                    flightId = flightId,
+                    points = batch,
+                    depCode = cur.depAirport?.code,
+                    arrCode = cur.arrAirport?.code,
+                    maxSpeedMs = cur.maxSpeedMs,
+                    maxAltM = cur.maxAltM,
+                    totalDistM = cur.totalDistanceM,
+                    elapsedSec = cur.elapsedSeconds,
+                    minG = cur.gMin,
+                    maxG = cur.gMax,
+                    totalPointCount = cur.recordedPointCount
+                )
+            }
+            refreshSavedFlights()
+        }
+    }
+
+    /** Synchronous flush for GPX export on Dispatchers.IO so latest points are guaranteed in SQLite. */
+    fun flushPendingPointsBlocking() {
+        val cur = _telemetry.value
+        val flightId = cur.activeFlightId ?: return
+        val batch: List<TrackPoint>
+        synchronized(pendingDbPoints) {
+            if (pendingDbPoints.isEmpty()) return
+            batch = ArrayList(pendingDbPoints)
+            pendingDbPoints.clear()
+        }
+        lastDbFlushMs = System.currentTimeMillis()
+        runCatching {
             db.appendPointsAndUpdateFlight(
                 flightId = flightId,
                 points = batch,
@@ -219,8 +252,8 @@ object TelemetryStore {
                 maxG = cur.gMax,
                 totalPointCount = cur.recordedPointCount
             )
-            refreshSavedFlights()
         }
+        refreshSavedFlights()
     }
 
     fun resetCurrentSession() {

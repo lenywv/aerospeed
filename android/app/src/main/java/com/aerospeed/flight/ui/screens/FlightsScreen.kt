@@ -50,11 +50,8 @@ fun FlightsScreen(telemetry: TelemetryState) {
     fun shareFlightGpx(record: FlightRecord) {
         scope.launch {
             val uri = withContext(Dispatchers.IO) {
-                TelemetryStore.flushPendingPoints()
-                val override = if (record.id == telemetry.activeFlightId && telemetry.liveTrail.isNotEmpty()) {
-                    null
-                } else null
-                TelemetryStore.db.exportFlightToGpxUri(record, override)
+                TelemetryStore.flushPendingPointsBlocking()
+                runCatching { TelemetryStore.db.exportFlightToGpxUri(record, null) }.getOrNull()
             }
             if (uri == null) {
                 Toast.makeText(context, "No GPS points recorded in this flight yet.", Toast.LENGTH_SHORT).show()
@@ -66,7 +63,11 @@ fun FlightsScreen(telemetry: TelemetryState) {
                 putExtra(Intent.EXTRA_SUBJECT, "AeroSpeed Flight Track GPX")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "Share GPX Flight Track"))
+            runCatching {
+                context.startActivity(Intent.createChooser(intent, "Share GPX Flight Track"))
+            }.onFailure {
+                Toast.makeText(context, "Unable to open share sheet.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

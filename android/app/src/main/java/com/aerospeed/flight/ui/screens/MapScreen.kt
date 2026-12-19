@@ -51,6 +51,7 @@ import kotlin.math.*
 fun MapScreen(telemetry: TelemetryState) {
     val colors = LocalCockpitColors.current
     val mapStatus by TelemetryStore.maps.status.collectAsState()
+    val tileRevision by TelemetryStore.maps.tileRevision.collectAsState()
     val scope = rememberCoroutineScope()
 
     var layerMode by remember { mutableStateOf(MapLayerMode.VECTOR) }
@@ -184,6 +185,8 @@ fun MapScreen(telemetry: TelemetryState) {
 
             // 4. Optional Offline Cached Raster Tile Overlay (zero network calls!)
             if (layerMode != MapLayerMode.VECTOR) {
+                @Suppress("UNUSED_EXPRESSION")
+                tileRevision // Trigger redraw as background tile decodes complete
                 val z = zoomLevel.roundToInt().coerceIn(2, 9)
                 val n = 1 shl z
                 val tileSizePx = (worldPx / n).toFloat()

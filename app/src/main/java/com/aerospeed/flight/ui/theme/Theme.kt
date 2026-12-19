@@ -5,6 +5,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -91,18 +92,20 @@ fun AeroSpeedTheme(
     content: @Composable () -> Unit
 ) {
     val palette = if (themeMode == CockpitTheme.NIGHT_RED) NightRedColors else GlassCyanColors
-    val scheme = darkColorScheme(
-        primary = palette.accent,
-        secondary = palette.green,
-        tertiary = palette.amber,
-        background = palette.bg,
-        surface = palette.surface,
-        surfaceVariant = palette.surfaceAlt,
-        onBackground = palette.textPrimary,
-        onSurface = palette.textPrimary,
-        onPrimary = Color.Black,
-        outline = palette.border
-    )
+    val scheme = remember(palette) {
+        darkColorScheme(
+            primary = palette.accent,
+            secondary = palette.green,
+            tertiary = palette.amber,
+            background = palette.bg,
+            surface = palette.surface,
+            surfaceVariant = palette.surfaceAlt,
+            onBackground = palette.textPrimary,
+            onSurface = palette.textPrimary,
+            onPrimary = Color.Black,
+            outline = palette.border
+        )
+    }
     CompositionLocalProvider(LocalCockpitColors provides palette) {
         MaterialTheme(colorScheme = scheme, content = content)
     }

@@ -44,6 +44,9 @@ object TelemetryStore {
     private val _telemetry = MutableStateFlow(TelemetryState())
     val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
 
+    private val _sensors = MutableStateFlow(SensorTelemetry())
+    val sensors: StateFlow<SensorTelemetry> = _sensors.asStateFlow()
+
     private val _savedFlights = MutableStateFlow<List<FlightRecord>>(emptyList())
     val savedFlights: StateFlow<List<FlightRecord>> = _savedFlights.asStateFlow()
 
@@ -134,6 +137,12 @@ object TelemetryStore {
                     .filterIndexed { idx, _ -> idx % 2 == 0 }
                     .takeLast(240)
                     .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
+                _sensors.update {
+                    it.copy(
+                        gMin = minOf(it.gMin, resumable.minG),
+                        gMax = maxOf(it.gMax, resumable.maxG)
+                    )
+                }
                 _telemetry.update {
                     if (it.activeFlightId != null || it.isSimulating) it else it.copy(
                         activeFlightId = resumable.id,
@@ -145,8 +154,6 @@ object TelemetryStore {
                         totalDistanceM = maxOf(it.totalDistanceM, resumable.totalDistM),
                         elapsedSeconds = maxOf(it.elapsedSeconds, resumable.elapsedSeconds),
                         recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
-                        gMin = minOf(it.gMin, resumable.minG),
-                        gMax = maxOf(it.gMax, resumable.maxG),
                         liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail,
                         profileSamples = if (it.profileSamples.isEmpty()) profile else it.profileSamples
                     )
@@ -157,6 +164,10 @@ object TelemetryStore {
 
     fun updateTelemetry(transform: (TelemetryState) -> TelemetryState) {
         _telemetry.update(transform)
+    }
+
+    fun updateSensors(transform: (SensorTelemetry) -> SensorTelemetry) {
+        _sensors.update(transform)
     }
 
     fun setSpeedUnit(unit: SpeedUnit) {
@@ -243,8 +254,7 @@ object TelemetryStore {
     }
 
     fun resetGPeaks() {
-        val curG = _telemetry.value.gForce
-        _telemetry.update { it.copy(gMin = curG, gMax = curG) }
+        _sensors.update { it.copy(gMin = it.gForce, gMax = it.gForce) }
     }
 
     fun setRecordingState(recording: Boolean) {
@@ -277,6 +287,12 @@ object TelemetryStore {
                         .filterIndexed { idx, _ -> idx % 2 == 0 }
                         .takeLast(240)
                         .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
+                    _sensors.update {
+                        it.copy(
+                            gMin = minOf(it.gMin, resumable.minG),
+                            gMax = maxOf(it.gMax, resumable.maxG)
+                        )
+                    }
                     _telemetry.update {
                         it.copy(
                             activeFlightId = resumable.id,
@@ -287,8 +303,6 @@ object TelemetryStore {
                             totalDistanceM = maxOf(it.totalDistanceM, resumable.totalDistM),
                             elapsedSeconds = maxOf(it.elapsedSeconds, resumable.elapsedSeconds),
                             recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
-                            gMin = minOf(it.gMin, resumable.minG),
-                            gMax = maxOf(it.gMax, resumable.maxG),
                             liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail,
                             profileSamples = if (it.profileSamples.isEmpty()) profile else it.profileSamples
                         )
@@ -327,6 +341,7 @@ object TelemetryStore {
 
     fun flushPendingPoints() {
         val cur = _telemetry.value
+        val curSensors = _sensors.value
         val flightId = cur.activeFlightId ?: return
         val batch: List<TrackPoint>
         synchronized(pendingDbPoints) {
@@ -336,7 +351,7 @@ object TelemetryStore {
             lastDbFlushMs = SystemClock.elapsedRealtime()
         }
         dbExecutor.execute {
-            writeBatchOnDbThread(flightId, batch, cur)
+            writeBatchOnDbThread(flightId, batch, cur, curSensors)
             refreshSavedFlightsSync()
         }
     }
@@ -344,6 +359,7 @@ object TelemetryStore {
     /** Synchronous FIFO barrier flush for GPX export and service shutdown. */
     fun flushPendingPointsBlocking() {
         val cur = _telemetry.value
+        val curSensors = _sensors.value
         val flightId = cur.activeFlightId
         val batch: List<TrackPoint>
         synchronized(pendingDbPoints) {
@@ -356,7 +372,7 @@ object TelemetryStore {
         }
         val future = dbExecutor.submit {
             if (flightId != null && batch.isNotEmpty()) {
-                writeBatchOnDbThread(flightId, batch, cur)
+                writeBatchOnDbThread(flightId, batch, cur, curSensors)
                 refreshSavedFlightsSync()
             }
         }
@@ -367,7 +383,12 @@ object TelemetryStore {
         }
     }
 
-    private fun writeBatchOnDbThread(flightId: Long, batch: List<TrackPoint>, cur: TelemetryState) {
+    private fun writeBatchOnDbThread(
+        flightId: Long,
+        batch: List<TrackPoint>,
+        cur: TelemetryState,
+        sensors: SensorTelemetry
+    ) {
         runCatching {
             db.appendPointsAndUpdateFlight(
                 flightId = flightId,
@@ -378,8 +399,8 @@ object TelemetryStore {
                 maxAltM = cur.maxAltM,
                 totalDistM = cur.totalDistanceM,
                 elapsedSec = cur.elapsedSeconds,
-                minG = cur.gMin,
-                maxG = cur.gMax,
+                minG = sensors.gMin,
+                maxG = sensors.gMax,
                 totalPointCount = cur.recordedPointCount
             )
         }.onFailure { err ->
@@ -402,6 +423,7 @@ object TelemetryStore {
             .putLong(KEY_LAST_RESET_MS, System.currentTimeMillis())
             .putBoolean(KEY_WAS_RECORDING, false)
             .apply()
+        _sensors.update { it.copy(gMin = 1.0f, gMax = 1.0f) }
         _telemetry.update {
             it.copy(
                 isRecording = false,
@@ -416,8 +438,6 @@ object TelemetryStore {
                 recordedPointCount = 0,
                 liveTrail = emptyList(),
                 profileSamples = emptyList(),
-                gMin = 1.0f,
-                gMax = 1.0f,
                 vsiFpm = 0.0,
                 smoothedEtaSpeedMs = 0.0
             )

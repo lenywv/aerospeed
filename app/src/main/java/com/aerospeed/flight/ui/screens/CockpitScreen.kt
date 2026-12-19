@@ -390,41 +390,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Real Cabin Barometer Card (native Android hardware superpower!)
-                CockpitCard {
-                    Text("CABIN BAROMETER", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 0.8.sp)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    if (telemetry.cabinPressureHpa != null && telemetry.cabinAltFt != null) {
-                        val cabText = if (telemetry.altUnit == AltUnit.M) {
-                            "${String.format(Locale.US, "%,d", (telemetry.cabinAltFt / AviationMath.FT_PER_M).roundToInt())} M"
-                        } else {
-                            "${String.format(Locale.US, "%,d", telemetry.cabinAltFt.roundToInt())} FT"
-                        }
-                        Text(
-                            text = cabText,
-                            style = monoStyle(20.sp, FontWeight.Black, colors.accent)
-                        )
-                        val cabVsi = telemetry.cabinVsiFpm.roundToInt()
-                        val cabTrend = when {
-                            abs(cabVsi) < 60 -> "STABLE"
-                            cabVsi > 0 -> "+$cabVsi FPM"
-                            else -> "$cabVsi FPM"
-                        }
-                        Text(
-                            text = String.format(Locale.US, "%.1f hPa • %s", telemetry.cabinPressureHpa, cabTrend),
-                            style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted)
-                        )
-                    } else {
-                        Text(
-                            text = if (telemetry.hasBarometer) "READING..." else "NO SENSOR",
-                            style = monoStyle(15.sp, FontWeight.Bold, colors.textMuted)
-                        )
-                        Text(
-                            text = "Phone barometer",
-                            style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
-                        )
-                    }
-                }
+                CabinBarometerCard(altUnit = telemetry.altUnit)
 
                 // G-Force + Flight Timer/Distance
                 CockpitCard {
@@ -433,23 +399,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(
-                            modifier = Modifier.clickable { TelemetryStore.resetGPeaks() }
-                        ) {
-                            Text("G-FORCE", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
-                            Text(
-                                text = String.format(Locale.US, "%.2f G", telemetry.gForce),
-                                style = monoStyle(
-                                    17.sp,
-                                    FontWeight.ExtraBold,
-                                    if (abs(telemetry.gForce - 1f) > 0.35f) colors.amber else colors.textPrimary
-                                )
-                            )
-                            Text(
-                                text = String.format(Locale.US, "%.2f/%.2f", telemetry.gMin, telemetry.gMax),
-                                style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
-                            )
-                        }
+                        GForceMetric()
                         Column(horizontalAlignment = Alignment.End) {
                             Text("SESSION", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
                             Text(
@@ -736,6 +686,71 @@ fun AirportChip(
             color = colors.textMuted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun CabinBarometerCard(altUnit: AltUnit) {
+    val colors = LocalCockpitColors.current
+    val sensors by TelemetryStore.sensors.collectAsState()
+    CockpitCard {
+        Text("CABIN BAROMETER", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 0.8.sp)
+        Spacer(modifier = Modifier.height(4.dp))
+        val pressure = sensors.cabinPressureHpa
+        val cabAltFt = sensors.cabinAltFt
+        if (pressure != null && cabAltFt != null) {
+            val cabText = if (altUnit == AltUnit.M) {
+                "${String.format(Locale.US, "%,d", (cabAltFt / AviationMath.FT_PER_M).roundToInt())} M"
+            } else {
+                "${String.format(Locale.US, "%,d", cabAltFt.roundToInt())} FT"
+            }
+            Text(
+                text = cabText,
+                style = monoStyle(20.sp, FontWeight.Black, colors.accent)
+            )
+            val cabVsi = sensors.cabinVsiFpm.roundToInt()
+            val cabTrend = when {
+                abs(cabVsi) < 60 -> "STABLE"
+                cabVsi > 0 -> "+$cabVsi FPM"
+                else -> "$cabVsi FPM"
+            }
+            Text(
+                text = String.format(Locale.US, "%.1f hPa • %s", pressure, cabTrend),
+                style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted)
+            )
+        } else {
+            Text(
+                text = if (sensors.hasBarometer) "READING..." else "NO SENSOR",
+                style = monoStyle(15.sp, FontWeight.Bold, colors.textMuted)
+            )
+            Text(
+                text = "Phone barometer",
+                style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
+            )
+        }
+    }
+}
+
+@Composable
+private fun GForceMetric() {
+    val colors = LocalCockpitColors.current
+    val sensors by TelemetryStore.sensors.collectAsState()
+    Column(
+        modifier = Modifier.clickable { TelemetryStore.resetGPeaks() }
+    ) {
+        Text("G-FORCE", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
+        Text(
+            text = String.format(Locale.US, "%.2f G", sensors.gForce),
+            style = monoStyle(
+                17.sp,
+                FontWeight.ExtraBold,
+                if (abs(sensors.gForce - 1f) > 0.35f) colors.amber else colors.textPrimary
+            )
+        )
+        Text(
+            text = String.format(Locale.US, "%.2f/%.2f", sensors.gMin, sensors.gMax),
+            style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
         )
     }
 }

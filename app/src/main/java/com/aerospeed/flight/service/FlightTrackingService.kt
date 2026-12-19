@@ -144,7 +144,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             "SVC",
             "onCreate barometer=${pressureSensor != null} accel=${accelSensor != null}"
         )
-        TelemetryStore.updateTelemetry { it.copy(hasBarometer = pressureSensor != null) }
+        TelemetryStore.updateSensors { it.copy(hasBarometer = pressureSensor != null) }
 
         createNotificationChannel()
         promoteToForegroundIfPermitted("Standby — Ready for GPS")
@@ -287,7 +287,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     }
 
     private fun updateNotificationIfDue(force: Boolean = false) {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (!force && (now - lastNotifUpdateMs) < 3000L) return
         lastNotifUpdateMs = now
 
@@ -439,14 +439,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                         }
                     }
                 }
-                gnssCallback = cb
-                runCatching {
+                val registered = runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         locationManager.registerGnssStatusCallback(mainExecutor, cb)
                     } else {
                         @Suppress("DEPRECATION")
                         locationManager.registerGnssStatusCallback(cb, mainHandler)
                     }
+                }.getOrDefault(false)
+                if (registered) {
+                    gnssCallback = cb
                     gnssRegistered = true
                 }
             }
@@ -623,9 +625,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         when (event.sensor.type) {
             Sensor.TYPE_PRESSURE -> {
                 val hPa = event.values[0]
-                if (hPa in 200f..1100f) {
+                if (hPa.isFinite() && hPa in 200f..1100f) {
                     val cabAltFt = AviationMath.pressureToAltitudeFeet(hPa)
-                    val now = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
                     if (lastCabinAltFt != null && lastCabinTimeMs > 0L) {
                         val dtSec = (now - lastCabinTimeMs) / 1000.0
                         if (dtSec >= 1.5) {
@@ -641,7 +643,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                         lastCabinTimeMs = now
                     }
                     lastPressureHpa = hPa
-                    TelemetryStore.updateTelemetry {
+                    TelemetryStore.updateSensors {
                         it.copy(
                             hasBarometer = true,
                             cabinPressureHpa = hPa,
@@ -656,6 +658,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 val x = event.values[0]
                 val y = event.values[1]
                 val z = event.values[2]
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return
                 val g = sqrt(x * x + y * y + z * z) / 9.80665f
                 val dt = if (lastAccelTsNs > 0L) {
                     ((event.timestamp - lastAccelTsNs) / 1e9f).coerceIn(0.005f, 0.2f)
@@ -664,11 +667,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 val alpha = 1f - exp(-dt / 0.22f)
                 smoothedG += alpha * (g - smoothedG)
 
-                // Publish to StateFlow at ~5 Hz (instead of 100-200 Hz) to protect battery
-                val now = System.currentTimeMillis()
+                // Publish to SensorTelemetry StateFlow at ~5 Hz (instead of 100-200 Hz) to protect battery
+                val now = SystemClock.elapsedRealtime()
                 if (now - lastGPublishMs >= 200L) {
                     lastGPublishMs = now
-                    TelemetryStore.updateTelemetry {
+                    TelemetryStore.updateSensors {
                         it.copy(
                             gForce = smoothedG,
                             gMin = min(it.gMin, smoothedG),
@@ -983,14 +986,14 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             altSource = altSource
         )
 
-        val shouldAddProfile = epochMs - lastProfileSampleMs >= 2000L
+        val shouldAddProfile = nowWallElapsedMs - lastProfileSampleMs >= 2000L || lastProfileSampleMs == 0L
         if (shouldAddProfile) {
-            lastProfileSampleMs = epochMs
+            lastProfileSampleMs = nowWallElapsedMs
         }
 
         // Periodic nearest city/airport lookup (every 5s to keep CPU light)
-        val refreshedNearest: NearestPlace? = if (epochMs - lastNearestLookupMs >= 5000L || cur.nearestPlace == null) {
-            lastNearestLookupMs = epochMs
+        val refreshedNearest: NearestPlace? = if (nowWallElapsedMs - lastNearestLookupMs >= 5000L || cur.nearestPlace == null) {
+            lastNearestLookupMs = nowWallElapsedMs
             TelemetryStore.assets.findNearestPlace(lat, lon)
         } else null
 
@@ -1104,11 +1107,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
 
         TelemetryStore.ensureActiveFlightId(isSimulated = true)
+        TelemetryStore.updateSensors { it.copy(hasBarometer = true) }
         TelemetryStore.updateTelemetry {
             it.copy(
                 isSimulating = true,
                 isRecording = true,
-                hasBarometer = true,
                 satellites = generateSimulatedSatellites(),
                 satellitesInUse = 11,
                 satellitesInView = 15
@@ -1159,8 +1162,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 withContext(Dispatchers.Main) {
                     if (!isActive || !TelemetryStore.telemetry.value.isSimulating) return@withContext
                     lastPressureHpa = simPressureHpa
-                    TelemetryStore.updateTelemetry {
+                    TelemetryStore.updateSensors {
                         it.copy(
+                            hasBarometer = true,
                             cabinPressureHpa = simPressureHpa,
                             cabinAltFt = cabinAltFt,
                             cabinVsiFpm = simCabinVsiFpm
@@ -1210,15 +1214,19 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             preSimDepAirport = null
             preSimArrAirport = null
             val realStatus = computeRealGpsStatusLabel()
+            TelemetryStore.updateSensors {
+                it.copy(
+                    hasBarometer = (pressureSensor != null),
+                    cabinPressureHpa = null,
+                    cabinAltFt = null,
+                    cabinVsiFpm = 0.0
+                )
+            }
             TelemetryStore.updateTelemetry {
                 it.copy(
                     isSimulating = false,
                     hasFix = false,
                     hasAltitude = false,
-                    hasBarometer = (pressureSensor != null),
-                    cabinPressureHpa = null,
-                    cabinAltFt = null,
-                    cabinVsiFpm = 0.0,
                     groundSpeedMs = 0.0,
                     wgsAltM = 0.0,
                     mslAltM = 0.0,

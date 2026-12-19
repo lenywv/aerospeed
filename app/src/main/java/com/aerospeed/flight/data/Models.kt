@@ -1,5 +1,7 @@
 package com.aerospeed.flight.data
 
+import androidx.compose.runtime.Immutable
+
 enum class SpeedUnit(val label: String) {
     KTS("KTS"),
     KMH("KM/H"),
@@ -171,14 +173,6 @@ data class TelemetryState(
     val vsiFpm: Double = 0.0,
     val trackDeg: Double? = null,
     val flightPhase: FlightPhase = FlightPhase.STANDBY,
-    // Cabin Barometer & Accelerometer
-    val hasBarometer: Boolean = false,
-    val cabinPressureHpa: Float? = null,
-    val cabinAltFt: Double? = null,
-    val cabinVsiFpm: Double = 0.0,
-    val gForce: Float = 1.0f,
-    val gMin: Float = 1.0f,
-    val gMax: Float = 1.0f,
     // Satellites (raw GNSS)
     val satellites: List<SatelliteInfo> = emptyList(),
     val satellitesInUse: Int = 0,
@@ -208,3 +202,14 @@ data class TelemetryState(
     val activeAltM: Double
         get() = if (useMslCorrection) mslAltM else wgsAltM
 }
+
+@Immutable
+data class SensorTelemetry(
+    val hasBarometer: Boolean = false,
+    val cabinPressureHpa: Float? = null,
+    val cabinAltFt: Double? = null,
+    val cabinVsiFpm: Double = 0.0,
+    val gForce: Float = 1.0f,
+    val gMin: Float = 1.0f,
+    val gMax: Float = 1.0f
+)

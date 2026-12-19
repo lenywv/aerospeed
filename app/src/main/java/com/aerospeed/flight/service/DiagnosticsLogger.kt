@@ -17,6 +17,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Thread-safe rolling log file writer (~200 KB cap) that trims oldest lines on newline
@@ -93,6 +95,10 @@ object DiagnosticsLogger {
     @Volatile private var writer: RollingLogWriter? = null
     @Volatile private var crashHandlerInstalled = false
 
+    private val logExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "AeroSpeed-Log").apply { isDaemon = true }
+    }
+
     private val throttleLock = Any()
     private val lastLoggedByKey = HashMap<String, Long>()
     private val suppressedByKey = HashMap<String, Int>()
@@ -119,6 +125,7 @@ object DiagnosticsLogger {
                             "CRASH",
                             "Uncaught exception on thread=${thread.name}: ${throwable::class.java.simpleName}: ${throwable.message}\n$stack"
                         )
+                        flushSync(1000L)
                     } catch (_: Throwable) {
                     } finally {
                         previous?.uncaughtException(thread, throwable)
@@ -135,9 +142,20 @@ object DiagnosticsLogger {
 
     fun log(category: String, message: String) {
         val w = writer ?: return
-        val ts = isoFormat.get()?.format(Date()) ?: ""
+        val nowMs = System.currentTimeMillis()
         runCatching {
-            w.appendLine("$ts [$category] $message")
+            logExecutor.execute {
+                val ts = isoFormat.get()?.format(Date(nowMs)) ?: ""
+                runCatching {
+                    w.appendLine("$ts [$category] $message")
+                }
+            }
+        }
+    }
+
+    internal fun flushSync(timeoutMs: Long = 2000L) {
+        runCatching {
+            logExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
         }
     }
 
@@ -157,9 +175,13 @@ object DiagnosticsLogger {
         log(category, "$message$suffix")
     }
 
-    fun getLogSizeBytes(): Long = writer?.sizeBytes() ?: 0L
+    fun getLogSizeBytes(): Long {
+        flushSync()
+        return writer?.sizeBytes() ?: 0L
+    }
 
     fun exportLogSnapshotUri(context: Context): Uri? {
+        flushSync()
         val ctx = context.applicationContext
         init(ctx)
 

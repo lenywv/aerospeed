@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Central state coordinator shared by FlightTrackingService (background foreground service)
@@ -44,6 +45,14 @@ object TelemetryStore {
     @Volatile private var initialized = false
     @Volatile var isUiInForeground: Boolean = false
     @Volatile var userStoppedService: Boolean = false
+    @Volatile var prefsRestored: Boolean = false
+        private set
+
+    private val prefLock = Any()
+    private val userModifiedPrefs = mutableSetOf<String>()
+
+    private val _assetsReady = MutableStateFlow(false)
+    val assetsReady: StateFlow<Boolean> = _assetsReady.asStateFlow()
 
     private val _telemetry = MutableStateFlow(TelemetryState())
     val telemetry: StateFlow<TelemetryState> = _telemetry.asStateFlow()
@@ -62,7 +71,9 @@ object TelemetryStore {
     private val dbExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "AeroSpeed-DB").apply { isDaemon = true }
     }
+    private val creatingActiveFlight = AtomicBoolean(false)
     private var lastDbFlushMs = 0L
+    private var lastSavedFlightsRefreshMs = 0L
 
     fun init(appContext: Context) {
         if (initialized) return
@@ -77,6 +88,7 @@ object TelemetryStore {
 
             scope.launch {
                 assets.loadAll()
+                _assetsReady.value = true
                 restorePreferences()
                 refreshSavedFlights()
             }
@@ -88,84 +100,94 @@ object TelemetryStore {
     }
 
     private fun restorePreferences() {
-        val speedUnit = runCatching {
-            SpeedUnit.valueOf(prefs.getString("speed_unit", SpeedUnit.KTS.name) ?: SpeedUnit.KTS.name)
-        }.getOrDefault(SpeedUnit.KTS)
-        val altUnit = runCatching {
-            AltUnit.valueOf(prefs.getString("alt_unit", AltUnit.FT.name) ?: AltUnit.FT.name)
-        }.getOrDefault(AltUnit.FT)
-        val theme = runCatching {
-            CockpitTheme.valueOf(prefs.getString("theme", CockpitTheme.GLASS_CYAN.name) ?: CockpitTheme.GLASS_CYAN.name)
-        }.getOrDefault(CockpitTheme.GLASS_CYAN)
-        val useMsl = prefs.getBoolean("use_msl", true)
-        val keepScreen = prefs.getBoolean("keep_screen", true)
-        val dep = assets.findAirportByCode(prefs.getString("dep_code", null))
-        val arr = assets.findAirportByCode(prefs.getString("arr_code", null))
-        val arc = if (dep != null && arr != null && dep.code != arr.code) {
-            AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, 96)
-        } else {
-            emptyList()
-        }
+        try {
+            val speedUnit = runCatching {
+                SpeedUnit.valueOf(prefs.getString("speed_unit", SpeedUnit.KTS.name) ?: SpeedUnit.KTS.name)
+            }.getOrDefault(SpeedUnit.KTS)
+            val altUnit = runCatching {
+                AltUnit.valueOf(prefs.getString("alt_unit", AltUnit.FT.name) ?: AltUnit.FT.name)
+            }.getOrDefault(AltUnit.FT)
+            val theme = runCatching {
+                CockpitTheme.valueOf(prefs.getString("theme", CockpitTheme.GLASS_CYAN.name) ?: CockpitTheme.GLASS_CYAN.name)
+            }.getOrDefault(CockpitTheme.GLASS_CYAN)
+            val useMsl = prefs.getBoolean("use_msl", true)
+            val keepScreen = prefs.getBoolean("keep_screen", true)
+            val dep = assets.findAirportByCode(prefs.getString("dep_code", null))
+            val arr = assets.findAirportByCode(prefs.getString("arr_code", null))
+            val arc = if (dep != null && arr != null && dep.code != arr.code) {
+                AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, 96)
+            } else {
+                emptyList()
+            }
 
-        _telemetry.update {
-            it.copy(
-                speedUnit = speedUnit,
-                altUnit = altUnit,
-                cockpitTheme = theme,
-                useMslCorrection = useMsl,
-                keepScreenOn = keepScreen,
-                depAirport = dep,
-                arrAirport = arr,
-                routeArc = arc
-            )
-        }
-
-        // If the app crashed or was manually restarted while actively recording (not paused/reset),
-        // restore the in-progress flight so live stats, trail, and SQLite log continue seamlessly.
-        synchronized(this) {
-            val cur = _telemetry.value
-            if (cur.activeFlightId != null || cur.isSimulating) return
-            if (!prefs.getBoolean(KEY_WAS_RECORDING, false)) return
-
-            val minEndMs = maxOf(
-                System.currentTimeMillis() - RESUME_WINDOW_MS,
-                prefs.getLong(KEY_LAST_RESET_MS, 0L)
-            )
-            val resumable = runCatching {
-                db.findResumableFlight(dep?.code, arr?.code, minEndMs)
-            }.getOrNull()
-            if (resumable != null && resumable.pointCount > 0) {
-                DiagnosticsLogger.log(
-                    "FLIGHT",
-                    "Auto-resumed flightId=${resumable.id} pts=${resumable.pointCount} elapsed=${resumable.elapsedSeconds}s (startup)"
-                )
-                val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
-                val profile = recentPoints
-                    .filterIndexed { idx, _ -> idx % 2 == 0 }
-                    .takeLast(240)
-                    .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
-                _sensors.update {
-                    it.copy(
-                        gMin = minOf(it.gMin, resumable.minG),
-                        gMax = maxOf(it.gMax, resumable.maxG)
-                    )
-                }
+            synchronized(prefLock) {
+                val modified = userModifiedPrefs.toSet()
+                val applyRoute = "dep_code" !in modified && "arr_code" !in modified
                 _telemetry.update {
-                    if (it.activeFlightId != null || it.isSimulating) it else it.copy(
-                        activeFlightId = resumable.id,
-                        isRecording = true,
-                        maxSpeedMs = maxOf(it.maxSpeedMs, resumable.maxSpeedMs),
-                        maxMach = maxOf(it.maxMach, resumable.maxSpeedMs / AviationMath.isaAtmosphere(resumable.maxAltM).first),
-                        maxAltM = if (it.hasMaxAlt) maxOf(it.maxAltM, resumable.maxAltM) else resumable.maxAltM,
-                        hasMaxAlt = it.hasMaxAlt || resumable.pointCount > 0,
-                        totalDistanceM = maxOf(it.totalDistanceM, resumable.totalDistM),
-                        elapsedSeconds = maxOf(it.elapsedSeconds, resumable.elapsedSeconds),
-                        recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
-                        liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail,
-                        profileSamples = if (it.profileSamples.isEmpty()) profile else it.profileSamples
+                    it.copy(
+                        speedUnit = if ("speed_unit" !in modified) speedUnit else it.speedUnit,
+                        altUnit = if ("alt_unit" !in modified) altUnit else it.altUnit,
+                        cockpitTheme = if ("theme" !in modified) theme else it.cockpitTheme,
+                        useMslCorrection = if ("use_msl" !in modified) useMsl else it.useMslCorrection,
+                        keepScreenOn = if ("keep_screen" !in modified) keepScreen else it.keepScreenOn,
+                        depAirport = if (applyRoute) dep else it.depAirport,
+                        arrAirport = if (applyRoute) arr else it.arrAirport,
+                        routeArc = if (applyRoute) arc else it.routeArc
                     )
                 }
             }
+
+            // If the app crashed or was manually restarted while actively recording (not paused/reset),
+            // restore the in-progress flight so live stats, trail, and SQLite log continue seamlessly.
+            synchronized(this) {
+                val cur = _telemetry.value
+                if (cur.activeFlightId != null || cur.isSimulating) return
+                if (!prefs.getBoolean(KEY_WAS_RECORDING, false)) return
+
+                val minEndMs = maxOf(
+                    System.currentTimeMillis() - RESUME_WINDOW_MS,
+                    prefs.getLong(KEY_LAST_RESET_MS, 0L)
+                )
+                val resumable = runCatching {
+                    db.findResumableFlight(dep?.code, arr?.code, minEndMs)
+                }.getOrNull()
+                if (resumable != null && resumable.pointCount > 0) {
+                    DiagnosticsLogger.log(
+                        "FLIGHT",
+                        "Auto-resumed flightId=${resumable.id} pts=${resumable.pointCount} elapsed=${resumable.elapsedSeconds}s (startup)"
+                    )
+                    val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
+                    val profile = recentPoints
+                        .filterIndexed { idx, _ -> idx % 2 == 0 }
+                        .takeLast(240)
+                        .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
+                    _sensors.update {
+                        it.copy(
+                            gMin = minOf(it.gMin, resumable.minG),
+                            gMax = maxOf(it.gMax, resumable.maxG)
+                        )
+                    }
+                    _telemetry.update {
+                        if (it.activeFlightId != null || it.isSimulating) it else it.copy(
+                            activeFlightId = resumable.id,
+                            isRecording = true,
+                            maxSpeedMs = maxOf(it.maxSpeedMs, resumable.maxSpeedMs),
+                            maxMach = maxOf(it.maxMach, resumable.maxSpeedMs / AviationMath.isaAtmosphere(resumable.maxAltM).first),
+                            maxAltM = if (it.hasMaxAlt) maxOf(it.maxAltM, resumable.maxAltM) else resumable.maxAltM,
+                            hasMaxAlt = it.hasMaxAlt || resumable.pointCount > 0,
+                            totalDistanceM = maxOf(it.totalDistanceM, resumable.totalDistM),
+                            elapsedSeconds = maxOf(it.elapsedSeconds, resumable.elapsedSeconds),
+                            recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
+                            liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail,
+                            profileSamples = if (it.profileSamples.isEmpty()) profile else it.profileSamples
+                        )
+                    }
+                } else {
+                    prefs.edit().putBoolean(KEY_WAS_RECORDING, false).apply()
+                }
+            }
+        } finally {
+            prefsRestored = true
         }
     }
 
@@ -182,11 +204,13 @@ object TelemetryStore {
     }
 
     fun setSpeedUnit(unit: SpeedUnit) {
+        synchronized(prefLock) { userModifiedPrefs.add("speed_unit") }
         prefs.edit().putString("speed_unit", unit.name).apply()
         _telemetry.update { it.copy(speedUnit = unit) }
     }
 
     fun setAltUnit(unit: AltUnit) {
+        synchronized(prefLock) { userModifiedPrefs.add("alt_unit") }
         prefs.edit().putString("alt_unit", unit.name).apply()
         _telemetry.update { it.copy(altUnit = unit) }
     }
@@ -197,18 +221,21 @@ object TelemetryStore {
         } else {
             CockpitTheme.GLASS_CYAN
         }
+        synchronized(prefLock) { userModifiedPrefs.add("theme") }
         prefs.edit().putString("theme", next.name).apply()
         _telemetry.update { it.copy(cockpitTheme = next) }
     }
 
     fun toggleMslCorrection() {
         val next = !_telemetry.value.useMslCorrection
+        synchronized(prefLock) { userModifiedPrefs.add("use_msl") }
         prefs.edit().putBoolean("use_msl", next).apply()
         _telemetry.update { it.copy(useMslCorrection = next) }
     }
 
     fun toggleKeepScreenOn() {
         val next = !_telemetry.value.keepScreenOn
+        synchronized(prefLock) { userModifiedPrefs.add("keep_screen") }
         prefs.edit().putBoolean("keep_screen", next).apply()
         _telemetry.update { it.copy(keepScreenOn = next) }
     }
@@ -239,6 +266,10 @@ object TelemetryStore {
         } else {
             emptyList()
         }
+        synchronized(prefLock) {
+            userModifiedPrefs.add("dep_code")
+            userModifiedPrefs.add("arr_code")
+        }
         prefs.edit()
             .putString("dep_code", dep?.code)
             .putString("arr_code", arr?.code)
@@ -253,6 +284,10 @@ object TelemetryStore {
             AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, 96)
         } else {
             emptyList()
+        }
+        synchronized(prefLock) {
+            userModifiedPrefs.add("dep_code")
+            userModifiedPrefs.add("arr_code")
         }
         _telemetry.update {
             it.copy(depAirport = dep, arrAirport = arr, routeArc = arc)
@@ -274,6 +309,9 @@ object TelemetryStore {
         }
         _telemetry.update { it.copy(isRecording = recording) }
     }
+
+    fun wasRecordingActive(): Boolean =
+        initialized && prefs.getBoolean(KEY_WAS_RECORDING, false)
 
     fun wasLocationPermissionRequested(): Boolean =
         initialized && prefs.getBoolean(KEY_LOC_PERM_REQUESTED, false)
@@ -352,6 +390,48 @@ object TelemetryStore {
         }
     }
 
+    fun ensureActiveFlightIdAsync(isSimulated: Boolean, onReady: ((Long) -> Unit)? = null) {
+        val existingId = _telemetry.value.activeFlightId
+        if (existingId != null) {
+            onReady?.invoke(existingId)
+            return
+        }
+        if (!creatingActiveFlight.compareAndSet(false, true)) {
+            if (onReady != null) {
+                dbExecutor.execute {
+                    onReady(_telemetry.value.activeFlightId ?: -1L)
+                }
+            }
+            return
+        }
+        dbExecutor.execute {
+            try {
+                val id = ensureActiveFlightId(isSimulated)
+                if (id > 0L) {
+                    val cur = _telemetry.value
+                    val curSensors = _sensors.value
+                    val batch: List<TrackPoint>
+                    synchronized(pendingDbPoints) {
+                        if (pendingDbPoints.isNotEmpty()) {
+                            batch = ArrayList(pendingDbPoints)
+                            pendingDbPoints.clear()
+                            lastDbFlushMs = SystemClock.elapsedRealtime()
+                        } else {
+                            batch = emptyList()
+                        }
+                    }
+                    if (batch.isNotEmpty()) {
+                        writeBatchOnDbThread(id, batch, cur, curSensors)
+                        refreshSavedFlightsSync()
+                    }
+                }
+                onReady?.invoke(id)
+            } finally {
+                creatingActiveFlight.set(false)
+            }
+        }
+    }
+
     fun queueRecordedPoint(point: TrackPoint, forceFlush: Boolean = false) {
         val shouldFlush: Boolean
         synchronized(pendingDbPoints) {
@@ -377,7 +457,10 @@ object TelemetryStore {
         }
         dbExecutor.execute {
             writeBatchOnDbThread(flightId, batch, cur, curSensors)
-            refreshSavedFlightsSync()
+            val now = SystemClock.elapsedRealtime()
+            if (lastSavedFlightsRefreshMs == 0L || (now - lastSavedFlightsRefreshMs) >= 30_000L) {
+                refreshSavedFlightsSync()
+            }
         }
     }
 
@@ -435,7 +518,10 @@ object TelemetryStore {
 
     private fun refreshSavedFlightsSync() {
         runCatching { db.getAllFlights() }
-            .onSuccess { _savedFlights.value = it }
+            .onSuccess {
+                lastSavedFlightsRefreshMs = SystemClock.elapsedRealtime()
+                _savedFlights.value = it
+            }
             .onFailure { err ->
                 DiagnosticsLogger.log("DB", "getAllFlights failed: ${err::class.java.simpleName}: ${err.message}")
             }

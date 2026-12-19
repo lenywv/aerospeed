@@ -127,12 +127,21 @@ class MainActivity : ComponentActivity() {
         val fineGranted = hasFineLocationPermission()
         val newlyGrantedFine = fineGranted && !hasLocationPermission
         hasLocationPermission = fineGranted
-        if (newlyGrantedFine) {
+        if (!fineGranted &&
+            FlightTrackingService.isServiceRunning &&
+            !TelemetryStore.telemetry.value.isSimulating
+        ) {
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_PERMISSION_REVOKED)
+        } else if (newlyGrantedFine) {
             TelemetryStore.userStoppedService = false
             maybeRequestNotificationPermission()
         }
         if (FlightTrackingService.isServiceRunning) {
-            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_UI_FOREGROUND)
+            if (!fineGranted && !TelemetryStore.telemetry.value.isSimulating) {
+                FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_PERMISSION_REVOKED)
+            } else {
+                FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_UI_FOREGROUND)
+            }
         } else if (fineGranted && !TelemetryStore.userStoppedService) {
             FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
             sentStartInCurrentOnStart = true
@@ -148,7 +157,12 @@ class MainActivity : ComponentActivity() {
         updateLocationPermanentlyDenied()
         updateNotificationPermanentlyDenied()
         logPermissionState("onResume", onlyOnChange = true)
-        if (newlyGrantedFine) {
+        if (!fineGranted &&
+            FlightTrackingService.isServiceRunning &&
+            !TelemetryStore.telemetry.value.isSimulating
+        ) {
+            FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_PERMISSION_REVOKED)
+        } else if (newlyGrantedFine) {
             TelemetryStore.userStoppedService = false
             FlightTrackingService.sendAction(this, FlightTrackingService.ACTION_START)
             sentStartInCurrentOnStart = true

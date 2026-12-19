@@ -278,14 +278,50 @@ class FlightDatabase(private val context: Context) :
     }
 
     fun deleteFlight(flightId: Long) {
+        var startTimeMs: Long? = null
+        var depCode: String? = null
+        var arrCode: String? = null
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         try {
+            db.rawQuery(
+                "SELECT start_time_ms, dep_code, arr_code FROM flights WHERE id = ?",
+                arrayOf(flightId.toString())
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    startTimeMs = c.getLong(0)
+                    depCode = if (c.isNull(1)) null else c.getString(1)
+                    arrCode = if (c.isNull(2)) null else c.getString(2)
+                }
+            }
             db.delete("track_points", "flight_id = ?", arrayOf(flightId.toString()))
             db.delete("flights", "id = ?", arrayOf(flightId.toString()))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
+        }
+
+        // Best-effort cleanup of cached GPX exports for the deleted flight
+        runCatching {
+            val exportsDir = File(context.cacheDir, "exports")
+            if (exportsDir.isDirectory) {
+                val startSec = startTimeMs?.let { it / 1000L }
+                if (startSec != null) {
+                    val label = if (!depCode.isNullOrBlank() && !arrCode.isNullOrBlank()) {
+                        "${depCode}_to_${arrCode}"
+                    } else {
+                        "Flight_$flightId"
+                    }
+                    File(exportsDir, "AeroSpeed_${label}_${startSec}.gpx").takeIf { it.isFile }?.delete()
+                    File(exportsDir, "AeroSpeed_${label}_${startSec}.gpx.tmp").takeIf { it.isFile }?.delete()
+                }
+                val prefix = "AeroSpeed_Flight_${flightId}_"
+                exportsDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.startsWith(prefix) && (f.name.endsWith(".gpx") || f.name.endsWith(".gpx.tmp"))) {
+                        f.delete()
+                    }
+                }
+            }
         }
     }
 

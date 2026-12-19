@@ -28,7 +28,7 @@ android {
         targetSdk = 35
         versionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull()
             ?: System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()
-            ?: 1
+            ?: 3
         versionName = "0.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

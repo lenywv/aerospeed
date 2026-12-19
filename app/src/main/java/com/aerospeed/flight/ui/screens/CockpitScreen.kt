@@ -33,6 +33,7 @@ import com.aerospeed.flight.ui.components.CompassRose
 import com.aerospeed.flight.ui.components.ProfileSparkline
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -482,11 +483,17 @@ fun CockpitScreen(telemetry: TelemetryState) {
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                val nowMs by produceState(initialValue = System.currentTimeMillis()) {
+                    while (true) {
+                        delay(15_000L)
+                        value = System.currentTimeMillis()
+                    }
+                }
                 val etaSpeed = max(telemetry.smoothedEtaSpeedMs, if (speedKts > 60.0) telemetry.groundSpeedMs else 0.0)
                 val remSec = if (etaSpeed > 25.0) (remRouteM / etaSpeed).toLong() else -1L
                 val timeLeftStr = if (remSec >= 0) AviationMath.formatRemainingHm(remSec) else "--:--"
                 val arrivalClock = if (remSec >= 0) {
-                    val etaEpoch = System.currentTimeMillis() + remSec * 1000L
+                    val etaEpoch = nowMs + remSec * 1000L
                     val arr = telemetry.arrAirport!!
                     "${AviationMath.formatClockForZone(etaEpoch, arr.tzId, arr.tzOffsetMin)} ${arr.code}"
                 } else "--:--"
@@ -534,7 +541,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
         ) {
             Button(
                 onClick = { FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_TOGGLE_RECORD) },
-                modifier = Modifier.weight(1f).height(46.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (telemetry.isRecording) colors.red.copy(alpha = 0.22f) else colors.accentSoft,
@@ -550,13 +557,16 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = if (telemetry.isRecording) "PAUSE" else "RECORD",
-                    style = monoStyle(11.sp, FontWeight.ExtraBold)
+                    style = monoStyle(11.sp, FontWeight.ExtraBold),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
             Button(
                 onClick = { TelemetryStore.setHudOpen(true) },
-                modifier = Modifier.weight(1f).height(46.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = colors.surfaceAlt,
@@ -566,7 +576,13 @@ fun CockpitScreen(telemetry: TelemetryState) {
             ) {
                 Icon(Icons.Default.Flip, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("WINDOW HUD", style = monoStyle(11.sp, FontWeight.ExtraBold))
+                Text(
+                    text = "WINDOW HUD",
+                    style = monoStyle(11.sp, FontWeight.ExtraBold),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
 
             Button(
@@ -578,7 +594,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     }
                     FlightTrackingService.sendAction(context, act)
                 },
-                modifier = Modifier.weight(1f).height(46.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = if (telemetry.isSimulating) colors.red.copy(alpha = 0.2f) else colors.amber.copy(alpha = 0.16f),
@@ -592,7 +608,13 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(4.dp))
-                Text(if (telemetry.isSimulating) "STOP SIM" else "DEMO SIM", style = monoStyle(11.sp, FontWeight.ExtraBold))
+                Text(
+                    text = if (telemetry.isSimulating) "STOP SIM" else "DEMO SIM",
+                    style = monoStyle(11.sp, FontWeight.ExtraBold),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 

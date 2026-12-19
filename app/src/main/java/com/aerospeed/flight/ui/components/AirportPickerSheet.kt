@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,10 +46,12 @@ fun AirportPickerSheet(
         containerColor = colors.surface,
         contentColor = colors.textPrimary
     ) {
+        val maxH = (LocalConfiguration.current.screenHeightDp * 0.85f).dp.coerceAtMost(560.dp)
+        val minH = minOf(380.dp, maxH)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 380.dp, max = 560.dp)
+                .heightIn(min = minH, max = maxH)
                 .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)

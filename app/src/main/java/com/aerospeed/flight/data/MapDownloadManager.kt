@@ -77,15 +77,32 @@ class MapDownloadManager(
     val tileRevision: StateFlow<Int> = _tileRevision.asStateFlow()
 
     companion object {
-        private const val NE_BASE = "https://raw.githubusercontent.com/martynafford/natural-earth-geojson/master/50m"
+        private const val NE_BASE = "https://raw.githubusercontent.com/martynafford/natural-earth-geojson/0b9a6ceb0a7032713abd9460ac1e995a9c60cd1e/50m"
         private const val URL_LAND_50M = "$NE_BASE/physical/ne_50m_land.json"
         private const val URL_BORDERS_50M = "$NE_BASE/cultural/ne_50m_admin_0_boundary_lines_land.json"
         private const val URL_LAKES_50M = "$NE_BASE/physical/ne_50m_lakes.json"
         private const val URL_CITIES_50M = "$NE_BASE/cultural/ne_50m_populated_places_simple.json"
         private const val MAX_GEOJSON_BYTES = 15 * 1024 * 1024
         private const val MAX_TILE_BYTES = 512 * 1024
+        private const val MAX_REDIRECTS = 3
+        private const val MAX_DISK_TILE_BYTES = 100L * 1024L * 1024L
+        private const val TARGET_DISK_TILE_BYTES = 85L * 1024L * 1024L
         private val CARTO_SHARDS = arrayOf("a", "b", "c", "d")
+        private val ALLOWED_HOSTS = setOf(
+            "raw.githubusercontent.com",
+            "server.arcgisonline.com",
+            "a.basemaps.cartocdn.com",
+            "b.basemaps.cartocdn.com",
+            "c.basemaps.cartocdn.com",
+            "d.basemaps.cartocdn.com"
+        )
     }
+
+    private data class FetchResult(
+        val bytes: ByteArray?,
+        val httpCode: Int,
+        val retryAfterSec: Long?
+    )
 
     fun refreshStatus() {
         val hdBytes = assets.hdPackSizeBytes()
@@ -326,6 +343,8 @@ class MapDownloadManager(
         try {
             var done = 0
             var ok = 0
+            var consecutiveRateLimits = 0
+            var rateLimitAborted = false
             val total = tiles.size.coerceAtLeast(1)
 
             for ((z, x, y) in tiles) {
@@ -335,6 +354,7 @@ class MapDownloadManager(
                 }
                 val file = tileFile(layerKey, z, x, y)
                 if (file.exists() && file.length() > 100) {
+                    runCatching { file.setLastModified(System.currentTimeMillis()) }
                     ok++
                 } else {
                     try {
@@ -344,18 +364,49 @@ class MapDownloadManager(
                             val shard = CARTO_SHARDS[(x + y) and 3]
                             "https://$shard.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
                         }
-                        val bytes = fetchBytes(urlStr, MAX_TILE_BYTES, requireImage = true)
-                        if (bytes != null && bytes.size > 100 && isValidImageTileBytes(bytes)) {
-                            writeBytesAtomically(file, bytes)
-                            missingTiles.remove("$layerKey/$z/$x/$y")
-                            ok++
+                        var attempt = 0
+                        var tileRateLimited = false
+                        while (attempt <= 2) {
+                            if (cancelFlag.get() || !currentCoroutineContext().isActive) {
+                                finishCancelled()
+                                return
+                            }
+                            val res = fetchBytes(urlStr, MAX_TILE_BYTES, requireImage = true)
+                            if (res.httpCode == 429 || res.httpCode == 503) {
+                                tileRateLimited = true
+                                if (attempt < 2) {
+                                    val backoffMs = res.retryAfterSec
+                                        ?.let { (it * 1000L).coerceIn(500L, 5_000L) }
+                                        ?: (1_000L shl attempt).coerceAtMost(5_000L)
+                                    delay(backoffMs)
+                                    attempt++
+                                    continue
+                                }
+                                break
+                            }
+                            tileRateLimited = false
+                            consecutiveRateLimits = 0
+                            val bytes = res.bytes
+                            if (bytes != null && bytes.size > 100 && isValidImageTileBytes(bytes)) {
+                                writeBytesAtomically(file, bytes)
+                                missingTiles.remove("$layerKey/$z/$x/$y")
+                                ok++
+                            }
+                            break
+                        }
+                        if (tileRateLimited) {
+                            consecutiveRateLimits++
+                            if (consecutiveRateLimits >= 3) {
+                                rateLimitAborted = true
+                                break
+                            }
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
                         // Skip failed tile gracefully
                     }
-                    delay(35)
+                    delay(50)
                 }
                 done++
                 if (done % 4 == 0 || done == total) {
@@ -368,14 +419,28 @@ class MapDownloadManager(
                 }
             }
 
-            val capSuffix = if (capped) " (capped at 650)" else ""
-            _status.update {
-                it.copy(
-                    isDownloading = false,
-                    downloadProgress = 1f,
-                    downloadLabel = "",
-                    lastMessage = "Cached $ok/$total offline tiles for $label$capSuffix!"
-                )
+            pruneTileCacheIfNeeded()
+
+            if (rateLimitAborted) {
+                DiagnosticsLogger.log("MAPS", "Aborted $label tile download after 3 consecutive rate-limit/503 responses ($ok/$total cached)")
+                _status.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 0f,
+                        downloadLabel = "",
+                        lastMessage = "Tile server rate-limited; cached $ok/$total tiles for $label. Try again later."
+                    )
+                }
+            } else {
+                val capSuffix = if (capped) " (capped at 650)" else ""
+                _status.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 1f,
+                        downloadLabel = "",
+                        lastMessage = "Cached $ok/$total offline tiles for $label$capSuffix!"
+                    )
+                }
             }
             refreshStatus()
         } catch (e: CancellationException) {
@@ -474,41 +539,129 @@ class MapDownloadManager(
     }
 
     private fun fetchText(urlStr: String): String {
-        val bytes = fetchBytes(urlStr, MAX_GEOJSON_BYTES, requireImage = false)
-            ?: throw IllegalStateException("Empty or invalid response")
+        val res = fetchBytes(urlStr, MAX_GEOJSON_BYTES, requireImage = false)
+        val bytes = res.bytes
+            ?: throw IllegalStateException(
+                if (res.httpCode > 0) "HTTP ${res.httpCode} response" else "Empty or invalid response"
+            )
         return String(bytes, Charsets.UTF_8)
     }
 
-    private fun fetchBytes(urlStr: String, maxBytes: Int, requireImage: Boolean = false): ByteArray? {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
-        conn.connectTimeout = 15_000
-        conn.readTimeout = 25_000
-        conn.setRequestProperty("User-Agent", "AeroSpeed-Android/${BuildConfig.VERSION_NAME}")
-        activeConnection.set(conn)
-        return try {
-            if (conn.responseCode !in 200..299) return null
-            if (!conn.url.protocol.equals("https", ignoreCase = true)) return null
-            if (requireImage) {
-                val contentType = conn.contentType?.lowercase(Locale.ROOT)
-                if (contentType == null || !contentType.startsWith("image/")) return null
-            }
-            conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                while (true) {
-                    if (cancelFlag.get()) return null
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    total += read
-                    if (total > maxBytes) return null
-                    out.write(buf, 0, read)
+    private fun isAllowedUrl(url: URL): Boolean {
+        if (!url.protocol.equals("https", ignoreCase = true)) return false
+        val host = url.host?.lowercase(Locale.ROOT) ?: return false
+        return host in ALLOWED_HOSTS
+    }
+
+    private fun fetchBytes(urlStr: String, maxBytes: Int, requireImage: Boolean = false): FetchResult {
+        var currentUrl = runCatching { URL(urlStr) }.getOrNull() ?: return FetchResult(null, -1, null)
+        if (!isAllowedUrl(currentUrl)) return FetchResult(null, -1, null)
+
+        for (redirectCount in 0..MAX_REDIRECTS) {
+            if (cancelFlag.get()) return FetchResult(null, -1, null)
+            val conn = currentUrl.openConnection() as HttpURLConnection
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 25_000
+            conn.setRequestProperty("User-Agent", "AeroSpeed-Android/${BuildConfig.VERSION_NAME}")
+            activeConnection.set(conn)
+            try {
+                val code = conn.responseCode
+                if (code == HttpURLConnection.HTTP_MOVED_PERM ||
+                    code == HttpURLConnection.HTTP_MOVED_TEMP ||
+                    code == HttpURLConnection.HTTP_SEE_OTHER ||
+                    code == 307 || code == 308
+                ) {
+                    if (redirectCount >= MAX_REDIRECTS) return FetchResult(null, code, null)
+                    val location = conn.getHeaderField("Location")?.trim()
+                    if (location.isNullOrEmpty()) return FetchResult(null, code, null)
+                    val nextUrl = runCatching { URL(currentUrl, location) }.getOrNull()
+                        ?: return FetchResult(null, code, null)
+                    if (!isAllowedUrl(nextUrl)) {
+                        DiagnosticsLogger.log("MAPS", "Blocked disallowed redirect host: ${nextUrl.protocol}://${nextUrl.host}")
+                        return FetchResult(null, code, null)
+                    }
+                    currentUrl = nextUrl
+                    continue
                 }
-                out.toByteArray()
+
+                if (code !in 200..299) {
+                    val retryAfterSec = conn.getHeaderField("Retry-After")?.trim()?.toLongOrNull()?.coerceAtLeast(0L)
+                    return FetchResult(null, code, retryAfterSec)
+                }
+
+                if (!isAllowedUrl(conn.url)) return FetchResult(null, code, null)
+                if (requireImage) {
+                    val contentType = conn.contentType?.lowercase(Locale.ROOT)
+                    if (contentType == null || !contentType.startsWith("image/")) {
+                        return FetchResult(null, code, null)
+                    }
+                }
+
+                val bytes = conn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        if (cancelFlag.get()) return FetchResult(null, code, null)
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) return FetchResult(null, code, null)
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                }
+                return FetchResult(bytes, code, null)
+            } finally {
+                activeConnection.compareAndSet(conn, null)
+                conn.disconnect()
             }
-        } finally {
-            activeConnection.compareAndSet(conn, null)
-            conn.disconnect()
+        }
+        return FetchResult(null, -1, null)
+    }
+
+    private fun pruneTileCacheIfNeeded() {
+        val files = mutableListOf<File>()
+        var totalBytes = 0L
+        tilesDir.walkTopDown().forEach { f ->
+            if (f.isFile) {
+                files.add(f)
+                totalBytes += f.length()
+            }
+        }
+        if (totalBytes <= MAX_DISK_TILE_BYTES) return
+
+        files.sortBy { it.lastModified() }
+        var deletedCount = 0
+        for (f in files) {
+            if (totalBytes <= TARGET_DISK_TILE_BYTES) break
+            val len = f.length()
+            if (runCatching { f.delete() }.getOrDefault(false)) {
+                totalBytes -= len
+                deletedCount++
+                pruneEmptyParentDirs(f.parentFile)
+            }
+        }
+        if (deletedCount > 0) {
+            DiagnosticsLogger.log("MAPS", "Pruned $deletedCount oldest cached tiles to stay within disk quota")
+        }
+    }
+
+    private fun pruneEmptyParentDirs(startDir: File?) {
+        val rootCanonical = runCatching { tilesDir.canonicalFile }.getOrElse { tilesDir.absoluteFile }
+        var dir = startDir
+        while (dir != null) {
+            val dirCanonical = runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile }
+            if (dirCanonical == rootCanonical) break
+            if (!dirCanonical.path.startsWith(rootCanonical.path)) break
+            val children = dir.listFiles()
+            if (children != null && children.isEmpty()) {
+                if (!runCatching { dir.delete() }.getOrDefault(false)) break
+                dir = dir.parentFile
+            } else {
+                break
+            }
         }
     }
 

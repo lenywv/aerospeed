@@ -18,6 +18,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.TextUnit
@@ -108,15 +109,18 @@ fun HudOverlay(telemetry: TelemetryState) {
             .displayCutoutPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp)
     ) {
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val isCompactHeight = maxHeight < 430.dp
         val statCount = if (etaStr != null) 4 else 3
-        val speedFontSp = min(maxWidth.value * 0.24f, maxHeight.value * 0.34f).coerceIn(56f, 152f).sp
-        val unitFontSp = (speedFontSp.value * 0.23f).coerceIn(14f, 34f).sp
-        val statValueSp = min(
+        val speedFontDp = min(maxHeight.value * 0.28f, maxWidth.value * 0.24f).coerceIn(48f, 104f)
+        val speedFontSp = (speedFontDp / fontScale).sp
+        val unitFontSp = ((speedFontDp * 0.23f).coerceIn(14f, 34f) / fontScale).sp
+        val statValueDp = min(
             maxWidth.value * (if (statCount == 4) 0.041f else 0.052f),
             maxHeight.value * 0.072f
-        ).coerceIn(13f, 30f).sp
-        val statLabelSp = (statValueSp.value * 0.45f).coerceIn(9f, 13f).sp
+        ).coerceIn(13f, 30f)
+        val statValueSp = (statValueDp / fontScale).sp
+        val statLabelSp = ((statValueDp * 0.45f).coerceIn(9f, 13f) / fontScale).sp
         val sectionGap = if (isCompactHeight) 14.dp else 28.dp
         val speedTrackingSp = (-speedFontSp.value * 0.038f).sp
 
@@ -141,7 +145,7 @@ fun HudOverlay(telemetry: TelemetryState) {
                     style = monoStyle(unitFontSp, FontWeight.ExtraBold, subColor),
                     maxLines = 1,
                     softWrap = false,
-                    modifier = Modifier.padding(bottom = (speedFontSp.value * 0.14f).dp)
+                    modifier = Modifier.padding(bottom = (speedFontDp * 0.14f).dp)
                 )
             }
 

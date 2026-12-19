@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.CockpitTheme
@@ -202,14 +203,28 @@ private fun CockpitTopBar(telemetry: TelemetryState) {
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         // Brand + Flight Phase Pill
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Icon(
                 Icons.Default.Flight,
                 contentDescription = null,
                 tint = colors.accent,
                 modifier = Modifier.size(20.dp)
             )
-            Text("AEROSPEED", style = monoStyle(14.sp, FontWeight.Black, colors.textPrimary), letterSpacing = 1.2.sp)
+            Text(
+                text = "AEROSPEED",
+                style = monoStyle(14.sp, FontWeight.Black, colors.textPrimary),
+                letterSpacing = 1.2.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(5.dp))
@@ -219,7 +234,10 @@ private fun CockpitTopBar(telemetry: TelemetryState) {
             ) {
                 Text(
                     text = telemetry.flightPhase.label,
-                    style = monoStyle(9.sp, FontWeight.ExtraBold, colors.accent)
+                    style = monoStyle(9.sp, FontWeight.ExtraBold, colors.accent),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -248,7 +266,10 @@ private fun CockpitTopBar(telemetry: TelemetryState) {
                 Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
                 Text(
                     text = if (telemetry.isSimulating) "SIM" else if (telemetry.hasFix) "±${telemetry.gpsAccuracyM.toInt()}m" else "GPS",
-                    style = monoStyle(10.sp, FontWeight.Bold, colors.textPrimary)
+                    style = monoStyle(10.sp, FontWeight.Bold, colors.textPrimary),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
@@ -256,7 +277,7 @@ private fun CockpitTopBar(telemetry: TelemetryState) {
             val isRed = telemetry.cockpitTheme == CockpitTheme.NIGHT_RED
             Box(
                 modifier = Modifier
-                    .size(30.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
                     .background(if (isRed) colors.red.copy(alpha = 0.25f) else colors.bg)
                     .border(1.dp, if (isRed) colors.red else colors.border, CircleShape)
@@ -267,7 +288,7 @@ private fun CockpitTopBar(telemetry: TelemetryState) {
                     Icons.Default.NightsStay,
                     contentDescription = "Night Vision Red Mode",
                     tint = if (isRed) colors.red else colors.textMuted,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }

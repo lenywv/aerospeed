@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -591,8 +592,8 @@ fun MapScreen(telemetry: TelemetryState) {
             }
         }
 
-        // Bottom Map Status HUD Strip
-        Row(
+        // Bottom Map Status HUD Strip + Layer Attribution
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
@@ -600,20 +601,47 @@ fun MapScreen(telemetry: TelemetryState) {
                 .clip(RoundedCornerShape(10.dp))
                 .background(colors.surface.copy(alpha = 0.90f))
                 .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
-            val baseStr = if (mapStatus.hasHdVectorPack) "HD 50M VECTOR" else "LITE 110M VECTOR"
-            val hudLeft = if (layerMode == MapLayerMode.VECTOR) {
-                "$baseStr • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
-            } else {
-                "${layerMode.label} (${mapStatus.cachedTileCount} TILES) • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val baseStr = if (mapStatus.hasHdVectorPack) "HD 50M VECTOR" else "LITE 110M VECTOR"
+                val hudLeft = if (layerMode == MapLayerMode.VECTOR) {
+                    "$baseStr • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
+                } else {
+                    "${layerMode.label} (${mapStatus.cachedTileCount} TILES) • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
+                }
+                Text(
+                    text = hudLeft,
+                    style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (followPlane) "LOCKED" else "FREE PAN",
+                    style = monoStyle(10.sp, FontWeight.ExtraBold, if (followPlane) colors.green else colors.amber),
+                    maxLines = 1,
+                    softWrap = false
+                )
             }
-            Text(hudLeft, style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted))
+            val attribution = when (layerMode) {
+                MapLayerMode.VECTOR -> "Map data: Natural Earth"
+                MapLayerMode.DARK_TILES -> "© CARTO • © OpenStreetMap contributors"
+                MapLayerMode.SATELLITE -> "Imagery © Esri, Maxar, Earthstar Geographics"
+            }
             Text(
-                text = if (followPlane) "LOCKED" else "FREE PAN",
-                style = monoStyle(10.sp, FontWeight.ExtraBold, if (followPlane) colors.green else colors.amber)
+                text = attribution,
+                style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted.copy(alpha = 0.8f)),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -778,6 +806,12 @@ fun MapScreen(telemetry: TelemetryState) {
                 } else if (mapStatus.lastMessage.isNotBlank()) {
                     Text(mapStatus.lastMessage, style = monoStyle(11.sp, FontWeight.Bold, colors.green))
                 }
+
+                Text(
+                    text = "Map sources: Natural Earth (vector base), © CARTO & © OpenStreetMap contributors (Dark tiles), Imagery © Esri, Maxar, Earthstar Geographics (Satellite tiles).",
+                    fontSize = 10.sp,
+                    color = colors.textMuted.copy(alpha = 0.85f)
+                )
             }
         }
     }

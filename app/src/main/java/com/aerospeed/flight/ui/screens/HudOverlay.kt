@@ -42,12 +42,11 @@ fun HudOverlay(telemetry: TelemetryState) {
     val scaleX = if (telemetry.hudMirrorMode == HudMirrorMode.FLIP_H) -1f else 1f
     val scaleY = if (telemetry.hudMirrorMode == HudMirrorMode.FLIP_V) -1f else 1f
 
-    val speedStr = AviationMath.formatSpeed(telemetry.groundSpeedMs, telemetry.speedUnit, telemetry.activeAltM)
+    val speedAltM = if (telemetry.hasAltitude) telemetry.activeAltM else 0.0
+    val speedStr = AviationMath.formatSpeed(telemetry.groundSpeedMs, telemetry.speedUnit, speedAltM)
     val (altVal, altUnit) = AviationMath.formatAltitude(telemetry.activeAltM, telemetry.altUnit, telemetry.hasAltitude)
     val altFull = if (altUnit.isEmpty()) altVal else "$altVal $altUnit"
-    val trkStr = telemetry.trackDeg?.let {
-        "${(((it % 360) + 360) % 360).roundToInt().toString().padStart(3, '0')}°"
-    } ?: "---°"
+    val trkStr = AviationMath.formatHeadingDegrees(telemetry.trackDeg)
     val vsi = telemetry.vsiFpm.roundToInt()
     val vsiStr = when {
         !telemetry.hasAltitude || abs(vsi) < 100 -> "0 FPM"

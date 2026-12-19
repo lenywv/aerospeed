@@ -36,6 +36,7 @@ import com.aerospeed.flight.data.*
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import java.util.Locale
 import kotlin.math.*
 
 /**
@@ -475,9 +476,9 @@ fun MapScreen(telemetry: TelemetryState) {
         ) {
             val baseStr = if (mapStatus.hasHdVectorPack) "HD 50M VECTOR" else "LITE 110M VECTOR"
             val hudLeft = if (layerMode == MapLayerMode.VECTOR) {
-                "$baseStr • Z${String.format("%.1f", zoomLevel)}"
+                "$baseStr • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
             } else {
-                "${layerMode.label} (${mapStatus.cachedTileCount} TILES) • Z${String.format("%.1f", zoomLevel)}"
+                "${layerMode.label} (${mapStatus.cachedTileCount} TILES) • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
             }
             Text(hudLeft, style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted))
             Text(
@@ -530,7 +531,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         }
                         if (mapStatus.hasHdVectorPack) {
                             Text(
-                                String.format("%.1f MB", mapStatus.hdVectorSizeMb),
+                                String.format(Locale.US, "%.1f MB", mapStatus.hdVectorSizeMb),
                                 style = monoStyle(11.sp, FontWeight.Bold, colors.green)
                             )
                         }

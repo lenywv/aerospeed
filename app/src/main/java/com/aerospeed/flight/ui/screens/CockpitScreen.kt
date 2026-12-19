@@ -33,6 +33,7 @@ import com.aerospeed.flight.ui.components.CompassRose
 import com.aerospeed.flight.ui.components.ProfileSparkline
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -88,7 +89,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     if (telemetry.hasFix || telemetry.isSimulating) {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(
-                            ClipData.newPlainText("GPS", String.format("%.5f, %.5f", telemetry.lat, telemetry.lon))
+                            ClipData.newPlainText("GPS", String.format(Locale.US, "%.5f, %.5f", telemetry.lat, telemetry.lon))
                         )
                         Toast.makeText(context, "Coordinates copied", Toast.LENGTH_SHORT).show()
                     }
@@ -111,6 +112,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     else "${p.distanceNm.roundToInt()} NM ${p.bearingFromPlace} OF ${p.name.uppercase()}$codePart"
                 } ?: if (telemetry.hasFix) {
                     String.format(
+                        Locale.US,
                         "%.3f°%s  %.3f°%s",
                         abs(telemetry.lat), if (telemetry.lat >= 0) "N" else "S",
                         abs(telemetry.lon), if (telemetry.lon >= 0) "E" else "W"
@@ -167,13 +169,14 @@ fun CockpitScreen(telemetry: TelemetryState) {
 
             Spacer(modifier = Modifier.height(4.dp))
 
+            val speedAltM = if (telemetry.hasAltitude) telemetry.activeAltM else 0.0
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.Bottom
             ) {
                 Text(
-                    text = AviationMath.formatSpeed(telemetry.groundSpeedMs, telemetry.speedUnit, telemetry.activeAltM),
+                    text = AviationMath.formatSpeed(telemetry.groundSpeedMs, telemetry.speedUnit, speedAltM),
                     style = monoStyle(60.sp, FontWeight.Black, colors.textPrimary),
                     letterSpacing = (-2).sp
                 )
@@ -185,8 +188,8 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 )
             }
 
-            // Aviation Speed Tape Bar (0–600 KTS)
-            val tapeFrac = (speedKts / 600.0).coerceIn(0.0, 1.0).toFloat()
+            // Aviation Speed Tape Bar (0–700 KTS for jet-stream tailwinds)
+            val tapeFrac = (speedKts / 700.0).coerceIn(0.0, 1.0).toFloat()
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -214,15 +217,19 @@ fun CockpitScreen(telemetry: TelemetryState) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 SubMetric(
                     "MAX",
-                    AviationMath.formatSpeed(telemetry.maxSpeedMs, telemetry.speedUnit, telemetry.activeAltM)
+                    if (telemetry.speedUnit == SpeedUnit.MACH) {
+                        String.format(Locale.US, "%.2f", telemetry.maxMach)
+                    } else {
+                        AviationMath.formatSpeed(telemetry.maxSpeedMs, telemetry.speedUnit, speedAltM)
+                    }
                 )
                 SubMetric(
                     "AVG",
-                    AviationMath.formatSpeed(avgSpeedMs, telemetry.speedUnit, telemetry.activeAltM)
+                    AviationMath.formatSpeed(avgSpeedMs, telemetry.speedUnit, speedAltM)
                 )
                 SubMetric(
                     if (telemetry.speedUnit == SpeedUnit.MACH) "KNOTS" else "GS MACH",
-                    if (telemetry.speedUnit == SpeedUnit.MACH) "${speedKts.roundToInt()}" else String.format("M %.2f", currentMach)
+                    if (telemetry.speedUnit == SpeedUnit.MACH) "${speedKts.roundToInt()}" else String.format(Locale.US, "M %.2f", currentMach)
                 )
             }
         }
@@ -248,7 +255,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
-                            text = if (telemetry.useMslCorrection) "EGM96 ON" else "RAW GPS",
+                            text = if (telemetry.useMslCorrection) "${telemetry.altSourceLabel} ON" else "RAW GPS",
                             style = monoStyle(9.sp, FontWeight.Bold, colors.accent)
                         )
                     }
@@ -330,13 +337,13 @@ fun CockpitScreen(telemetry: TelemetryState) {
             HorizontalDivider(color = colors.border.copy(alpha = 0.6f))
             Spacer(modifier = Modifier.height(8.dp))
 
-            val (maxAltVal, maxAltUnit) = AviationMath.formatAltitude(telemetry.maxAltM, telemetry.altUnit, telemetry.maxAltM > 0.0)
+            val (maxAltVal, maxAltUnit) = AviationMath.formatAltitude(telemetry.maxAltM, telemetry.altUnit, telemetry.hasMaxAlt)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 SubMetric("MAX ALT", if (maxAltUnit.isEmpty()) maxAltVal else "$maxAltVal $maxAltUnit")
                 SubMetric("ISA OAT", if (telemetry.hasAltitude) "${oatC.roundToInt()}°C" else "---")
                 SubMetric(
                     "GEOID CORR",
-                    if (telemetry.hasFix) String.format("%+.0f FT", -telemetry.geoidOffsetM * AviationMath.FT_PER_M) else "---"
+                    if (telemetry.hasFix) String.format(Locale.US, "%+.0f FT", -telemetry.geoidOffsetM * AviationMath.FT_PER_M) else "---"
                 )
             }
         }
@@ -354,9 +361,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("TRACK", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted))
-                    val trkStr = telemetry.trackDeg?.let {
-                        "${(((it % 360) + 360) % 360).roundToInt().toString().padStart(3, '0')}°"
-                    } ?: "---°"
+                    val trkStr = AviationMath.formatHeadingDegrees(telemetry.trackDeg)
                     Text(trkStr, style = monoStyle(14.sp, FontWeight.ExtraBold, colors.accent))
                 }
                 Spacer(modifier = Modifier.height(6.dp))
@@ -369,7 +374,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 val footer = if (destBearing != null) {
-                    "BRG ${destBearing.roundToInt().toString().padStart(3, '0')}° → ${telemetry.arrAirport?.code}"
+                    "BRG ${AviationMath.formatHeadingDegrees(destBearing)} → ${telemetry.arrAirport?.code}"
                 } else {
                     telemetry.trackDeg?.let { AviationMath.cardinalFull(it) } ?: "AWAITING MOTION"
                 }
@@ -390,8 +395,13 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     Text("CABIN BAROMETER", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 0.8.sp)
                     Spacer(modifier = Modifier.height(4.dp))
                     if (telemetry.cabinPressureHpa != null && telemetry.cabinAltFt != null) {
+                        val cabText = if (telemetry.altUnit == AltUnit.M) {
+                            "${String.format(Locale.US, "%,d", (telemetry.cabinAltFt / AviationMath.FT_PER_M).roundToInt())} M"
+                        } else {
+                            "${String.format(Locale.US, "%,d", telemetry.cabinAltFt.roundToInt())} FT"
+                        }
                         Text(
-                            text = "${String.format("%,d", telemetry.cabinAltFt.roundToInt())} FT",
+                            text = cabText,
                             style = monoStyle(20.sp, FontWeight.Black, colors.accent)
                         )
                         val cabVsi = telemetry.cabinVsiFpm.roundToInt()
@@ -401,7 +411,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                             else -> "$cabVsi FPM"
                         }
                         Text(
-                            text = String.format("%.1f hPa • %s", telemetry.cabinPressureHpa, cabTrend),
+                            text = String.format(Locale.US, "%.1f hPa • %s", telemetry.cabinPressureHpa, cabTrend),
                             style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted)
                         )
                     } else {
@@ -428,7 +438,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
                         ) {
                             Text("G-FORCE", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
                             Text(
-                                text = String.format("%.2f G", telemetry.gForce),
+                                text = String.format(Locale.US, "%.2f G", telemetry.gForce),
                                 style = monoStyle(
                                     17.sp,
                                     FontWeight.ExtraBold,
@@ -436,14 +446,14 @@ fun CockpitScreen(telemetry: TelemetryState) {
                                 )
                             )
                             Text(
-                                text = String.format("%.2f/%.2f", telemetry.gMin, telemetry.gMax),
+                                text = String.format(Locale.US, "%.2f/%.2f", telemetry.gMin, telemetry.gMax),
                                 style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
                             )
                         }
                         Column(horizontalAlignment = Alignment.End) {
                             Text("SESSION", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
                             Text(
-                                text = String.format("%.1f NM", telemetry.totalDistanceM / AviationMath.METERS_PER_NM),
+                                text = String.format(Locale.US, "%.1f NM", telemetry.totalDistanceM / AviationMath.METERS_PER_NM),
                                 style = monoStyle(15.sp, FontWeight.ExtraBold, colors.green)
                             )
                             Text(
@@ -559,7 +569,11 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     .clip(RoundedCornerShape(8.dp))
                     .border(1.dp, colors.border, RoundedCornerShape(8.dp))
             ) {
-                ProfileSparkline(samples = telemetry.profileSamples)
+                ProfileSparkline(
+                    samples = telemetry.profileSamples,
+                    altUnit = telemetry.altUnit,
+                    speedUnit = telemetry.speedUnit
+                )
             }
         }
 

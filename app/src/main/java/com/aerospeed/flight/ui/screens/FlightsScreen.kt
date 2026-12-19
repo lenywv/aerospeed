@@ -327,10 +327,17 @@ fun FlightsScreen(telemetry: TelemetryState) {
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
+                    val maxSpdVal = AviationMath.formatSpeed(flight.maxSpeedMs, telemetry.speedUnit, flight.maxAltM)
+                    val (maxAltVal, maxAltUnit) = AviationMath.formatAltitude(
+                        flight.maxAltM,
+                        telemetry.altUnit,
+                        flight.pointCount > 0 || flight.maxAltM > 0.0
+                    )
+                    val maxAltStr = if (maxAltUnit.isEmpty()) maxAltVal else "$maxAltVal $maxAltUnit"
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         SubMetric("DIST", "${(flight.totalDistM / AviationMath.METERS_PER_NM).roundToInt()} NM")
-                        SubMetric("MAX SPD", "${(flight.maxSpeedMs * AviationMath.KTS_PER_MS).roundToInt()} KTS")
-                        SubMetric("MAX ALT", "${(flight.maxAltM * AviationMath.FT_PER_M).roundToInt()} FT")
+                        SubMetric("MAX SPD", "$maxSpdVal ${telemetry.speedUnit.label}")
+                        SubMetric("MAX ALT", maxAltStr)
                         SubMetric("TIME", AviationMath.formatDurationHms(flight.elapsedSeconds))
                     }
                 }

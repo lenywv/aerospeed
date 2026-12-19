@@ -11,16 +11,19 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
+import com.aerospeed.flight.data.AltUnit
 import com.aerospeed.flight.data.AviationMath
 import com.aerospeed.flight.data.ProfileSample
+import com.aerospeed.flight.data.SpeedUnit
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 @Composable
 fun ProfileSparkline(
     samples: List<ProfileSample>,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    altUnit: AltUnit = AltUnit.FT,
+    speedUnit: SpeedUnit = SpeedUnit.KTS
 ) {
     val colors = LocalCockpitColors.current
 
@@ -63,12 +66,14 @@ fun ProfileSparkline(
             return@Canvas
         }
 
-        var maxAlt = 1000.0
-        var maxSpd = 50.0
+        var actualMaxAltM = 0.0
+        var actualMaxSpdMs = 0.0
         for (s in samples) {
-            if (s.altM > maxAlt) maxAlt = s.altM
-            if (s.speedMs > maxSpd) maxSpd = s.speedMs
+            if (s.altM.isFinite() && s.altM > actualMaxAltM) actualMaxAltM = s.altM
+            if (s.speedMs.isFinite() && s.speedMs > actualMaxSpdMs) actualMaxSpdMs = s.speedMs
         }
+        val axisMaxAlt = max(300.0, actualMaxAltM)
+        val axisMaxSpd = max(25.0, actualMaxSpdMs)
 
         val altPath = Path()
         val altFill = Path()
@@ -76,8 +81,10 @@ fun ProfileSparkline(
 
         for (i in samples.indices) {
             val x = pad + (i.toFloat() / (samples.size - 1)) * (w - pad * 2)
-            val altY = h - pad - ((max(0.0, samples[i].altM) / maxAlt).toFloat()) * (h - pad * 2)
-            val spdY = h - pad - ((max(0.0, samples[i].speedMs) / maxSpd).toFloat()) * (h - pad * 2)
+            val altSample = if (samples[i].altM.isFinite()) samples[i].altM else 0.0
+            val spdSample = if (samples[i].speedMs.isFinite()) samples[i].speedMs else 0.0
+            val altY = h - pad - ((max(0.0, altSample) / axisMaxAlt).toFloat()) * (h - pad * 2)
+            val spdY = h - pad - ((max(0.0, spdSample) / axisMaxSpd).toFloat()) * (h - pad * 2)
             if (i == 0) {
                 altPath.moveTo(x, altY)
                 altFill.moveTo(x, h - pad)
@@ -96,7 +103,12 @@ fun ProfileSparkline(
         drawPath(altPath, color = colors.accent, style = Stroke(width = 2.dp.toPx()))
         drawPath(spdPath, color = colors.green, style = Stroke(width = 1.6.dp.toPx()))
 
-        // Peak labels
+        // Peak labels reflect true recorded peaks, never the axis minimum floor
+        val (peakAltVal, peakAltUnit) = AviationMath.formatAltitude(actualMaxAltM, altUnit, hasAltitude = true)
+        val peakAltLabel = if (peakAltUnit.isEmpty()) "MAX $peakAltVal" else "MAX $peakAltVal $peakAltUnit"
+        val peakSpdVal = AviationMath.formatSpeed(actualMaxSpdMs, speedUnit, actualMaxAltM)
+        val peakSpdLabel = "MAX $peakSpdVal ${speedUnit.label}"
+
         val lblPaint = android.graphics.Paint().apply {
             isAntiAlias = true
             textSize = 9.dp.toPx()
@@ -106,7 +118,7 @@ fun ProfileSparkline(
         lblPaint.color = colors.accent.toArgb()
         lblPaint.textAlign = android.graphics.Paint.Align.LEFT
         drawContext.canvas.nativeCanvas.drawText(
-            "MAX ${(maxAlt * AviationMath.FT_PER_M).roundToInt()} FT",
+            peakAltLabel,
             pad,
             13.dp.toPx(),
             lblPaint
@@ -114,7 +126,7 @@ fun ProfileSparkline(
         lblPaint.color = colors.green.toArgb()
         lblPaint.textAlign = android.graphics.Paint.Align.RIGHT
         drawContext.canvas.nativeCanvas.drawText(
-            "MAX ${(maxSpd * AviationMath.KTS_PER_MS).roundToInt()} KTS",
+            peakSpdLabel,
             w - pad,
             13.dp.toPx(),
             lblPaint

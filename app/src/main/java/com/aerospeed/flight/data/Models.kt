@@ -4,7 +4,7 @@ enum class SpeedUnit(val label: String) {
     KTS("KTS"),
     KMH("KM/H"),
     MPH("MPH"),
-    MACH("MACH")
+    MACH("GS MACH")
 }
 
 enum class AltUnit(val label: String) {
@@ -160,11 +160,14 @@ data class TelemetryState(
     val groundSpeedMs: Double = 0.0,
     val smoothedEtaSpeedMs: Double = 0.0,
     val maxSpeedMs: Double = 0.0,
+    val maxMach: Double = 0.0,
     val wgsAltM: Double = 0.0,
     val mslAltM: Double = 0.0,
     val geoidOffsetM: Double = 0.0,
+    val altSourceLabel: String = "EGM96",
     val useMslCorrection: Boolean = true,
     val maxAltM: Double = 0.0,
+    val hasMaxAlt: Boolean = false,
     val vsiFpm: Double = 0.0,
     val trackDeg: Double? = null,
     val flightPhase: FlightPhase = FlightPhase.STANDBY,

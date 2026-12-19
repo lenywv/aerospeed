@@ -1008,16 +1008,24 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             safeAccM > 400f -> "WEAK GPS (±${safeAccM.roundToInt()}m)"
             else -> "GPS LOCKED (±${safeAccM.roundToInt()}m)"
         }
+        val instMach = smoothedSpeed / AviationMath.isaAtmosphere(if (hasAltitude) finalMslAltM else 0.0).first
+        val resolvedAltLabel = when (altSource) {
+            "MSL_NATIVE" -> "MSL NATIVE"
+            else -> "EGM96"
+        }
 
         TelemetryStore.updateTelemetry {
             val updatedDist = if (isRecording) it.totalDistanceM + deltaDistM else it.totalDistanceM
             val updatedCount = if (isRecording) it.recordedPointCount + 1 else it.recordedPointCount
-            val updatedTrail = (it.liveTrail + trackPoint).takeLast(900)
+            val updatedTrail = appendDecimated(it.liveTrail, trackPoint, 900)
             val updatedProfiles = if (shouldAddProfile) {
-                (it.profileSamples + ProfileSample(epochMs, finalMslAltM, smoothedSpeed)).takeLast(240)
+                appendDecimated(it.profileSamples, ProfileSample(epochMs, finalMslAltM, smoothedSpeed), 240)
             } else {
                 it.profileSamples
             }
+            val updatedMaxAlt = if (hasAltitude) {
+                if (it.hasMaxAlt) max(it.maxAltM, finalMslAltM) else finalMslAltM
+            } else it.maxAltM
             it.copy(
                 hasFix = true,
                 hasAltitude = hasAltitude,
@@ -1030,10 +1038,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 groundSpeedMs = smoothedSpeed,
                 smoothedEtaSpeedMs = etaSpeed,
                 maxSpeedMs = max(it.maxSpeedMs, smoothedSpeed),
+                maxMach = max(it.maxMach, instMach),
                 wgsAltM = finalWgsAltM,
                 mslAltM = finalMslAltM,
                 geoidOffsetM = effectiveGeoidN,
-                maxAltM = if (hasAltitude) max(it.maxAltM, finalMslAltM) else it.maxAltM,
+                altSourceLabel = resolvedAltLabel,
+                maxAltM = updatedMaxAlt,
+                hasMaxAlt = hasAltitude || it.hasMaxAlt,
                 vsiFpm = newVsiFpm,
                 trackDeg = finalTrack,
                 flightPhase = phase,
@@ -1048,6 +1059,20 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             TelemetryStore.queueRecordedPoint(trackPoint)
         }
         updateNotificationIfDue()
+    }
+
+    /**
+     * Dynamically halves sample density when capacity is reached so liveTrail and profileSamples
+     * retain the entire flight from takeoff to landing within a fixed memory cap.
+     */
+    private fun <T> appendDecimated(existing: List<T>, item: T, maxSize: Int): List<T> {
+        if (existing.size < maxSize) return existing + item
+        val out = ArrayList<T>((maxSize / 2) + 2)
+        for (i in existing.indices step 2) {
+            out.add(existing[i])
+        }
+        out.add(item)
+        return out
     }
 
     // --- Realistic Built-in Jet Demo Simulator ---

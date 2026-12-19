@@ -474,8 +474,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val next = !cur.isRecording
         if (next) {
             val id = TelemetryStore.ensureActiveFlightId(cur.isSimulating)
-            TelemetryStore.setRecordingState(true)
-            DiagnosticsLogger.log("FLIGHT", "Recording started flightId=$id isSim=${cur.isSimulating}")
+            if (id > 0L) {
+                TelemetryStore.setRecordingState(true)
+                DiagnosticsLogger.log("FLIGHT", "Recording started flightId=$id isSim=${cur.isSimulating}")
+            } else {
+                DiagnosticsLogger.log("FLIGHT", "Recording start aborted: invalid flightId=$id")
+            }
         } else {
             TelemetryStore.setRecordingState(false)
             TelemetryStore.flushPendingPoints()
@@ -850,9 +854,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         var isRecording = cur.isRecording
         if (!isRecording && !isSim && speedKts > 75.0) {
             val id = TelemetryStore.ensureActiveFlightId(false)
-            TelemetryStore.setRecordingState(true)
-            isRecording = true
-            DiagnosticsLogger.log("FLIGHT", "Auto-started recording (>75 kts) flightId=$id spd=${speedKts.roundToInt()}kts")
+            if (id > 0L) {
+                TelemetryStore.setRecordingState(true)
+                isRecording = true
+                DiagnosticsLogger.log("FLIGHT", "Auto-started recording (>75 kts) flightId=$id spd=${speedKts.roundToInt()}kts")
+            }
         }
 
         val altSource: String? = when {
@@ -881,23 +887,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             altSource = altSource
         )
 
-        val newTrail = (cur.liveTrail + trackPoint).takeLast(900)
-        val newProfiles = if (epochMs - lastProfileSampleMs >= 2000L) {
+        val shouldAddProfile = epochMs - lastProfileSampleMs >= 2000L
+        if (shouldAddProfile) {
             lastProfileSampleMs = epochMs
-            (cur.profileSamples + ProfileSample(epochMs, finalMslAltM, smoothedSpeed)).takeLast(240)
-        } else cur.profileSamples
+        }
 
         // Periodic nearest city/airport lookup (every 5s to keep CPU light)
-        val nearest = if (epochMs - lastNearestLookupMs >= 5000L || cur.nearestPlace == null) {
+        val refreshedNearest: NearestPlace? = if (epochMs - lastNearestLookupMs >= 5000L || cur.nearestPlace == null) {
             lastNearestLookupMs = epochMs
             TelemetryStore.assets.findNearestPlace(lat, lon)
-        } else cur.nearestPlace
-
-        val newDist = if (isRecording) cur.totalDistanceM + deltaDistM else cur.totalDistanceM
-        val newRecCount = if (isRecording) cur.recordedPointCount + 1 else cur.recordedPointCount
-        if (isRecording) {
-            TelemetryStore.queueRecordedPoint(trackPoint)
-        }
+        } else null
 
         lastLat = lat
         lastLon = lon
@@ -914,6 +913,14 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
 
         TelemetryStore.updateTelemetry {
+            val updatedDist = if (isRecording) it.totalDistanceM + deltaDistM else it.totalDistanceM
+            val updatedCount = if (isRecording) it.recordedPointCount + 1 else it.recordedPointCount
+            val updatedTrail = (it.liveTrail + trackPoint).takeLast(900)
+            val updatedProfiles = if (shouldAddProfile) {
+                (it.profileSamples + ProfileSample(epochMs, finalMslAltM, smoothedSpeed)).takeLast(240)
+            } else {
+                it.profileSamples
+            }
             it.copy(
                 hasFix = true,
                 hasAltitude = hasAltitude,
@@ -933,12 +940,15 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 vsiFpm = newVsiFpm,
                 trackDeg = finalTrack,
                 flightPhase = phase,
-                totalDistanceM = newDist,
-                recordedPointCount = newRecCount,
-                liveTrail = newTrail,
-                profileSamples = newProfiles,
-                nearestPlace = nearest
+                totalDistanceM = updatedDist,
+                recordedPointCount = updatedCount,
+                liveTrail = updatedTrail,
+                profileSamples = updatedProfiles,
+                nearestPlace = refreshedNearest ?: it.nearestPlace
             )
+        }
+        if (isRecording) {
+            TelemetryStore.queueRecordedPoint(trackPoint)
         }
         updateNotificationIfDue()
     }

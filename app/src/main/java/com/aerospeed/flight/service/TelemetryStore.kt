@@ -251,6 +251,10 @@ object TelemetryStore {
                         "Auto-resumed flightId=${resumable.id} pts=${resumable.pointCount} elapsed=${resumable.elapsedSeconds}s (ensure)"
                     )
                     val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
+                    val profile = recentPoints
+                        .filterIndexed { idx, _ -> idx % 2 == 0 }
+                        .takeLast(240)
+                        .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
                     _telemetry.update {
                         it.copy(
                             activeFlightId = resumable.id,
@@ -261,14 +265,23 @@ object TelemetryStore {
                             recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
                             gMin = minOf(it.gMin, resumable.minG),
                             gMax = maxOf(it.gMax, resumable.maxG),
-                            liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail
+                            liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail,
+                            profileSamples = if (it.profileSamples.isEmpty()) profile else it.profileSamples
                         )
                     }
                     return resumable.id
                 }
             }
 
-            val newId = db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
+            val newId = runCatching {
+                db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
+            }.onFailure { err ->
+                DiagnosticsLogger.log("DB", "createFlight failed isSim=$isSimulated: ${err::class.java.simpleName}: ${err.message}")
+            }.getOrDefault(-1L)
+            if (newId <= 0L) {
+                DiagnosticsLogger.log("DB", "createFlight returned invalid id=$newId isSim=$isSimulated")
+                return -1L
+            }
             DiagnosticsLogger.log("FLIGHT", "Created flightId=$newId isSim=$isSimulated")
             _telemetry.update { it.copy(activeFlightId = newId) }
             refreshSavedFlights()

@@ -4,7 +4,12 @@ on:
   push:
     branches: [ main ]
     paths:
-      - 'android/**'
+      - 'app/**'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - 'gradlew'
       - '.github/workflows/android-build.yml'
   workflow_dispatch:
 
@@ -32,23 +37,21 @@ jobs:
 
       - name: Prepare Gradle wrapper and SDK licenses
         run: |
-          sed -i 's/\r$//' android/gradlew
-          chmod +x android/gradlew
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
           if [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
       - name: Run Unit Tests
-        working-directory: android
         run: ./gradlew testDebugUnitTest --no-daemon
 
       - name: Build Release APK
-        working-directory: android
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AeroSpeed-Android-APK
-          path: android/app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/*.apk
           retention-days: 30

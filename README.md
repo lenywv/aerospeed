@@ -22,14 +22,14 @@
 
 ## Repository Layout
 
-* `android/` — Native Android Gradle project (`com.aerospeed.flight`, minSdk 26, compileSdk/targetSdk 35, Kotlin + Jetpack Compose).
+* `app/` — Native Android application module (`com.aerospeed.flight`, minSdk 26, compileSdk/targetSdk 35, Kotlin + Jetpack Compose).
 * `.github/workflows/android-build.yml` — GitHub Actions CI running unit tests and building release APK artifacts.
 
 ---
 
 ## Build & Test
 
-From `android/`:
+From the repository root:
 
 ```powershell
 # Windows (PowerShell)
@@ -43,7 +43,7 @@ From `android/`:
 ./gradlew assembleRelease --no-daemon
 ```
 
-On pushes touching `android/**` or `.github/workflows/android-build.yml`, GitHub Actions runs `testDebugUnitTest`, builds the release APK, and uploads `AeroSpeed-Android-APK` as a workflow artifact.
+On pushes to `main` touching Android/Gradle files or `.github/workflows/android-build.yml`, GitHub Actions runs `testDebugUnitTest`, builds the release APK, and uploads `AeroSpeed-Android-APK` as a workflow artifact.
 
 ---
 

@@ -11,11 +11,12 @@ Thumbs.db
 *.key
 
 # Android Studio / Gradle local build artifacts
-android/local.properties
-android/.gradle/
-android/build/
-android/app/build/
-android/captures/
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
 *.hprof
 *.jks
 *.keystore

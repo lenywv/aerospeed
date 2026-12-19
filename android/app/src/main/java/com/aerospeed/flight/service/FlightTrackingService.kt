@@ -47,6 +47,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         const val NOTIF_ID = 3001
 
         const val ACTION_START = "com.aerospeed.action.START"
+        const val ACTION_RESTART_GPS = "com.aerospeed.action.RESTART_GPS"
         const val ACTION_TOGGLE_RECORD = "com.aerospeed.action.TOGGLE_RECORD"
         const val ACTION_START_SIM = "com.aerospeed.action.START_SIM"
         const val ACTION_STOP_SIM = "com.aerospeed.action.STOP_SIM"
@@ -56,14 +57,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         fun sendAction(context: Context, action: String) {
             val intent = Intent(context, FlightTrackingService::class.java).apply { this.action = action }
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
+                // Start as normal service from foreground UI so Android 12-17 never throws
+                // ForegroundServiceDidNotStartInTimeException when location permission is absent
+                // (e.g., running Demo Sim). The service promotes itself to FGS when permitted.
+                context.startService(intent)
             } catch (_: Exception) {
-                // Fallback if Android 14+ blocks background FGS start; try normal startService if app is foreground
-                runCatching { context.startService(intent) }
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    }
+                }
             }
         }
     }
@@ -76,6 +79,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var pressureSensor: Sensor? = null
     private var accelSensor: Sensor? = null
 
+    private var foregroundActive = false
     private var locationUpdatesRegistered = false
     private var gnssRegistered = false
     private var gnssCallback: GnssStatus.Callback? = null
@@ -83,10 +87,22 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastAltM = Double.NaN
-    private var lastFixElapsedMs = 0L
+    private var lastCallbackElapsedMs = 0L
+    private var lastPosElapsedMs = 0L
+    private var lastAltElapsedMs = 0L
     private var lastNearestLookupMs = 0L
     private var lastProfileSampleMs = 0L
     private var lastNotifUpdateMs = 0L
+
+    // Coherent resync guards for cabin multipath horizontal & vertical jumps
+    private var jumpCandidateLat = Double.NaN
+    private var jumpCandidateLon = Double.NaN
+    private var jumpCandidateTimeMs = 0L
+    private var jumpCandidateCount = 0
+
+    private var altCandidateM = Double.NaN
+    private var altCandidateTimeMs = 0L
+    private var altCandidateCount = 0
 
     // Barometer smoothing
     private var lastPressureHpa: Float? = null
@@ -114,31 +130,27 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         TelemetryStore.updateTelemetry { it.copy(hasBarometer = pressureSensor != null) }
 
         createNotificationChannel()
-        if (!startForegroundCompat(buildNotification("Standby — Ready for GPS"))) {
-            // On Android 14+, starting a location FGS without location permission or from background fails.
-            // Stop cleanly instead of crashing with SecurityException / ForegroundServiceDidNotStartInTimeException.
-            stopSelf()
-            return
-        }
+        promoteToForegroundIfPermitted("Standby — Ready for GPS")
         registerSensors()
         startGpsAndGnss()
         startHousekeepingTimer()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteToForegroundIfPermitted("Standby — Ready for GPS")
         when (intent?.action) {
             ACTION_START -> startGpsAndGnss()
+            ACTION_RESTART_GPS -> restartGpsAndGnss()
             ACTION_TOGGLE_RECORD -> toggleRecording()
             ACTION_START_SIM -> startSimulator()
             ACTION_STOP_SIM -> stopSimulator()
             ACTION_RESET -> resetSession()
             ACTION_STOP_SERVICE -> {
-                TelemetryStore.flushPendingPoints()
+                TelemetryStore.flushPendingPointsBlocking()
                 stopSelf()
                 return START_NOT_STICKY
             }
             null -> {
-                // OS restarted service after process death; ensure GPS is attached if permitted
                 startGpsAndGnss()
             }
         }
@@ -153,11 +165,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         serviceScope.cancel()
         unregisterSensors()
         stopGpsAndGnss()
-        TelemetryStore.flushPendingPoints()
+        TelemetryStore.flushPendingPointsBlocking()
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(notification: Notification): Boolean {
+    private fun promoteToForegroundIfPermitted(initialText: String): Boolean {
+        if (foregroundActive) return true
         val hasFine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -165,26 +178,20 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             this, Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !(hasFine || hasCoarse)) {
+            return false
+        }
+
+        val notification = buildNotification(initialText)
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (hasFine || hasCoarse) {
-                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
-                    true
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    // Android 14+ forbids calling startForeground() without the declared foregroundServiceType
-                    // and forbids FOREGROUND_SERVICE_TYPE_LOCATION without location permission.
-                    TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION PERMISSION NEEDED") }
-                    false
-                } else {
-                    startForeground(NOTIF_ID, notification)
-                    true
-                }
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             } else {
                 startForeground(NOTIF_ID, notification)
-                true
             }
+            foregroundActive = true
+            true
         } catch (_: Exception) {
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION PERMISSION NEEDED") }
             false
         }
     }
@@ -237,6 +244,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         } else {
             "Searching satellites (${t.satellitesInUse}/${t.satellitesInView} sats)"
         }
+        if (!foregroundActive) return
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.notify(NOTIF_ID, buildNotification(text))
@@ -256,7 +264,38 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         sensorManager.unregisterListener(this)
     }
 
+    private fun clearTrackingAnchors() {
+        lastLat = Double.NaN
+        lastLon = Double.NaN
+        lastAltM = Double.NaN
+        lastCallbackElapsedMs = 0L
+        lastPosElapsedMs = 0L
+        lastAltElapsedMs = 0L
+        jumpCandidateCount = 0
+        jumpCandidateLat = Double.NaN
+        jumpCandidateLon = Double.NaN
+        jumpCandidateTimeMs = 0L
+        altCandidateCount = 0
+        altCandidateM = Double.NaN
+        altCandidateTimeMs = 0L
+    }
+
+    private fun restartGpsAndGnss() {
+        stopGpsAndGnss()
+        clearTrackingAnchors()
+        TelemetryStore.updateTelemetry {
+            it.copy(
+                hasFix = false,
+                gpsStatusLabel = "RESTARTING GPS...",
+                searchStartEpochMs = System.currentTimeMillis()
+            )
+        }
+        startGpsAndGnss()
+        updateNotificationIfDue(force = true)
+    }
+
     private fun startGpsAndGnss() {
+        val wasRegistered = locationUpdatesRegistered && gnssRegistered
         val hasFine = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
@@ -334,11 +373,14 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 }
             }
 
-            TelemetryStore.updateTelemetry {
-                it.copy(
-                    gpsStatusLabel = if (gpsEnabled) "SEARCHING SATELLITES" else "GPS OFF IN SETTINGS",
-                    searchStartEpochMs = System.currentTimeMillis()
-                )
+            val cur = TelemetryStore.telemetry.value
+            if (!wasRegistered || (!cur.hasFix && !cur.isSimulating)) {
+                TelemetryStore.updateTelemetry {
+                    it.copy(
+                        gpsStatusLabel = if (gpsEnabled) "SEARCHING SATELLITES" else "GPS OFF IN SETTINGS",
+                        searchStartEpochMs = if (!wasRegistered) System.currentTimeMillis() else it.searchStartEpochMs
+                    )
+                }
             }
         } catch (e: SecurityException) {
             TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION DENIED") }
@@ -379,8 +421,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 if (cur.isRecording) {
                     TelemetryStore.updateTelemetry { it.copy(elapsedSeconds = it.elapsedSeconds + 1L) }
                 }
-                if (!cur.isSimulating && cur.hasFix && lastFixElapsedMs > 0L) {
-                    val ageSec = (SystemClock.elapsedRealtime() - lastFixElapsedMs) / 1000L
+                if (!cur.isSimulating && cur.hasFix && lastCallbackElapsedMs > 0L) {
+                    val ageSec = (SystemClock.elapsedRealtime() - lastCallbackElapsedMs) / 1000L
                     if (ageSec >= 15L) {
                         TelemetryStore.updateTelemetry {
                             it.copy(gpsStatusLabel = "SIGNAL STALE (${ageSec}s)")
@@ -397,19 +439,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val next = !cur.isRecording
         if (next) {
             TelemetryStore.ensureActiveFlightId(cur.isSimulating)
-            TelemetryStore.updateTelemetry { it.copy(isRecording = true) }
+            TelemetryStore.setRecordingState(true)
         } else {
-            TelemetryStore.updateTelemetry { it.copy(isRecording = false) }
+            TelemetryStore.setRecordingState(false)
             TelemetryStore.flushPendingPoints()
         }
         updateNotificationIfDue(force = true)
     }
 
     private fun resetSession() {
-        lastLat = Double.NaN
-        lastLon = Double.NaN
-        lastAltM = Double.NaN
-        lastFixElapsedMs = 0L
+        clearTrackingAnchors()
         TelemetryStore.resetCurrentSession()
         updateNotificationIfDue(force = true)
     }
@@ -417,14 +456,27 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     // --- LocationListener ---
     override fun onLocationChanged(location: Location) {
         if (TelemetryStore.telemetry.value.isSimulating) return
+        val nativeMslM = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && location.hasMslAltitude()) {
+            location.mslAltitudeMeters
+        } else null
+        val vertAccM = if (location.hasVerticalAccuracy()) location.verticalAccuracyMeters else null
+        val fixElapsedMs = if (location.elapsedRealtimeNanos > 0L) {
+            location.elapsedRealtimeNanos / 1_000_000L
+        } else {
+            SystemClock.elapsedRealtime()
+        }
+
         processPosition(
             lat = location.latitude,
             lon = location.longitude,
             wgsAltM = if (location.hasAltitude()) location.altitude else null,
+            nativeMslAltM = nativeMslM,
+            verticalAccuracyM = vertAccM,
             speedMs = if (location.hasSpeed()) location.speed.toDouble() else null,
             bearingDeg = if (location.hasBearing()) location.bearing.toDouble() else null,
             accuracyM = if (location.hasAccuracy()) location.accuracy else 15f,
             epochMs = if (location.time > 0) location.time else System.currentTimeMillis(),
+            fixElapsedMs = fixElapsedMs,
             isSim = false
         )
     }
@@ -514,20 +566,23 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         lat: Double,
         lon: Double,
         wgsAltM: Double?,
+        nativeMslAltM: Double? = null,
+        verticalAccuracyM: Float? = null,
         speedMs: Double?,
         bearingDeg: Double?,
         accuracyM: Float,
         epochMs: Long,
+        fixElapsedMs: Long = SystemClock.elapsedRealtime(),
         isSim: Boolean
     ) {
         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
         val cur = TelemetryStore.telemetry.value
-        val nowElapsedMs = SystemClock.elapsedRealtime()
+        val nowWallElapsedMs = SystemClock.elapsedRealtime()
+        lastCallbackElapsedMs = nowWallElapsedMs
 
         // Reject severely degraded cabin multipath fixes once locked (> 1200m),
-        // while keeping status honest instead of freezing into SIGNAL STALE.
+        // without touching lastPosElapsedMs or lastAltElapsedMs.
         if (!isSim && cur.hasFix && accuracyM > 1200f) {
-            lastFixElapsedMs = nowElapsedMs
             TelemetryStore.updateTelemetry {
                 it.copy(
                     gpsAccuracyM = accuracyM,
@@ -538,11 +593,99 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             return
         }
 
-        // Geoid undulation N (m): H_msl = h_wgs84 - N
+        // Reject physically impossible horizontal multipath teleports (> 380 m/s ≈ 738 kts)
+        // for ANY positive dt (no 180s loophole). Requires 5 tight-accuracy coherent fixes to resync,
+        // and never resyncs across impossible continental teleports (> 50 km beyond max aircraft reach).
+        if (!isSim && !lastLat.isNaN() && lastPosElapsedMs > 0L) {
+            val dtSecCheck = ((fixElapsedMs - lastPosElapsedMs) / 1000.0).coerceAtLeast(0.2)
+            val jumpDistM = AviationMath.haversineMeters(lastLat, lastLon, lat, lon)
+            val jumpSpeedMs = jumpDistM / dtSecCheck
+            val tolM = max(400.0, min(accuracyM * 2.0, 900.0))
+            if (jumpSpeedMs > 380.0 && jumpDistM > tolM) {
+                val maxPlausibleReachM = max(50_000.0, 380.0 * dtSecCheck * 1.5)
+                val tightAcc = accuracyM <= 80f && (verticalAccuracyM == null || verticalAccuracyM <= 80f)
+                if (jumpDistM > maxPlausibleReachM || !tightAcc) {
+                    jumpCandidateCount = 0
+                    return
+                }
+
+                val coherentWithPrevCandidate = if (jumpCandidateCount > 0 && !jumpCandidateLat.isNaN()) {
+                    val candDt = ((fixElapsedMs - jumpCandidateTimeMs) / 1000.0).coerceAtLeast(0.2)
+                    val candDist = AviationMath.haversineMeters(jumpCandidateLat, jumpCandidateLon, lat, lon)
+                    (candDist / candDt) <= 380.0
+                } else false
+
+                jumpCandidateCount = if (coherentWithPrevCandidate) jumpCandidateCount + 1 else 1
+                jumpCandidateLat = lat
+                jumpCandidateLon = lon
+                jumpCandidateTimeMs = fixElapsedMs
+
+                if (jumpCandidateCount < 5) {
+                    return
+                }
+                // 5 consecutive tight-accuracy coherent fixes: resync horizontal anchor cleanly.
+                // Keep lastAltM intact unless vertical accuracy is also tight (prevents 2D ghost flips).
+                jumpCandidateCount = 0
+                lastLat = Double.NaN
+                lastLon = Double.NaN
+                lastPosElapsedMs = 0L
+                if (verticalAccuracyM != null && verticalAccuracyM <= 60f) {
+                    lastAltM = Double.NaN
+                    lastAltElapsedMs = 0L
+                }
+            } else {
+                jumpCandidateCount = 0
+            }
+        }
+
+        // Geoid undulation N (m): H_msl = h_wgs84 - N (prefer Android 14+ native MSL when available)
         val geoidN = AviationMath.geoidUndulationMeters(lat, lon, TelemetryStore.assets.egm96Grid)
-        val hasNewAlt = wgsAltM != null && wgsAltM.isFinite()
-        val finalWgsAltM = if (hasNewAlt) wgsAltM!! else if (cur.hasAltitude) cur.wgsAltM else 0.0
-        val finalMslAltM = if (hasNewAlt) finalWgsAltM - geoidN else if (cur.hasAltitude) cur.mslAltM else 0.0
+        val hasRawAlt = (nativeMslAltM != null && nativeMslAltM.isFinite()) || (wgsAltM != null && wgsAltM.isFinite())
+        val candidateWgsAltM = if (wgsAltM != null && wgsAltM.isFinite()) wgsAltM else if (nativeMslAltM != null && nativeMslAltM.isFinite()) nativeMslAltM + geoidN else 0.0
+        val candidateMslAltM = if (nativeMslAltM != null && nativeMslAltM.isFinite()) nativeMslAltM else candidateWgsAltM - geoidN
+
+        // Reject physically impossible vertical multipath flips (> 120 m/s ≈ 23,600 fpm) using dedicated lastAltElapsedMs,
+        // with a 4-fix tight-VDOP vertical resync so altitude can never permanently freeze.
+        var acceptNewAlt = hasRawAlt
+        var altResynced = false
+        if (!isSim && acceptNewAlt && cur.hasAltitude && !lastAltM.isNaN() && lastAltElapsedMs > 0L) {
+            val dtSecAlt = ((fixElapsedMs - lastAltElapsedMs) / 1000.0).coerceAtLeast(0.5)
+            val dAltM = abs(candidateMslAltM - lastAltM)
+            val vertSpeedMs = dAltM / dtSecAlt
+            val poorVdop = verticalAccuracyM != null && verticalAccuracyM > 250f && dAltM > 150.0
+            val impossibleJump = vertSpeedMs > 120.0 && dAltM > 200.0
+
+            if (poorVdop || impossibleJump) {
+                val tightVdop = verticalAccuracyM == null || verticalAccuracyM <= 60f
+                if (tightVdop) {
+                    val coherentAlt = if (altCandidateCount > 0 && !altCandidateM.isNaN()) {
+                        val candDt = ((fixElapsedMs - altCandidateTimeMs) / 1000.0).coerceAtLeast(0.5)
+                        (abs(candidateMslAltM - altCandidateM) / candDt) <= 35.0
+                    } else false
+                    altCandidateCount = if (coherentAlt) altCandidateCount + 1 else 1
+                    altCandidateM = candidateMslAltM
+                    altCandidateTimeMs = fixElapsedMs
+
+                    if (altCandidateCount >= 4) {
+                        altCandidateCount = 0
+                        altResynced = true
+                        acceptNewAlt = true
+                    } else {
+                        acceptNewAlt = false
+                    }
+                } else {
+                    altCandidateCount = 0
+                    acceptNewAlt = false
+                }
+            } else {
+                altCandidateCount = 0
+            }
+        }
+
+        val hasNewAlt = acceptNewAlt
+        val finalWgsAltM = if (hasNewAlt) candidateWgsAltM else if (cur.hasAltitude) cur.wgsAltM else 0.0
+        val finalMslAltM = if (hasNewAlt) candidateMslAltM else if (cur.hasAltitude) cur.mslAltM else 0.0
+        val effectiveGeoidN = if (hasNewAlt) finalWgsAltM - finalMslAltM else geoidN
         val hasAltitude = hasNewAlt || cur.hasAltitude
 
         var computedSpeed = speedMs?.takeIf { it.isFinite() && it >= 0.0 && it <= 420.0 }
@@ -550,8 +693,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         var deltaDistM = 0.0
         var newVsiFpm = cur.vsiFpm
 
-        if (!lastLat.isNaN() && lastFixElapsedMs > 0L) {
-            val dtSec = (nowElapsedMs - lastFixElapsedMs) / 1000.0
+        if (!lastLat.isNaN() && lastPosElapsedMs > 0L) {
+            val dtSec = (fixElapsedMs - lastPosElapsedMs) / 1000.0
             if (dtSec >= 0.4) {
                 val distM = AviationMath.haversineMeters(lastLat, lastLon, lat, lon)
                 val impliedSpeed = distM / dtSec
@@ -566,12 +709,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                         computedBearing = AviationMath.bearingDegrees(lastLat, lastLon, lat, lon)
                     }
                 }
-                if (hasNewAlt && !lastAltM.isNaN() && dtSec >= 0.8) {
-                    val dAltFt = (finalMslAltM - lastAltM) * AviationMath.FT_PER_M
-                    val instVsi = (dAltFt / dtSec) * 60.0
-                    if (abs(instVsi) < 12000.0) {
-                        newVsiFpm = newVsiFpm * 0.72 + instVsi * 0.28
-                    }
+            }
+        }
+
+        if (hasNewAlt && !altResynced && !lastAltM.isNaN() && lastAltElapsedMs > 0L) {
+            val dtAltSec = (fixElapsedMs - lastAltElapsedMs) / 1000.0
+            if (dtAltSec >= 0.8) {
+                val dAltFt = (finalMslAltM - lastAltM) * AviationMath.FT_PER_M
+                val instVsi = (dAltFt / dtAltSec) * 60.0
+                if (abs(instVsi) < 12000.0) {
+                    newVsiFpm = newVsiFpm * 0.72 + instVsi * 0.28
                 }
             }
         }
@@ -604,6 +751,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         var isRecording = cur.isRecording
         if (!isRecording && !isSim && speedKts > 75.0) {
             TelemetryStore.ensureActiveFlightId(false)
+            TelemetryStore.setRecordingState(true)
             isRecording = true
         }
 
@@ -638,8 +786,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
         lastLat = lat
         lastLon = lon
-        if (hasNewAlt) lastAltM = finalMslAltM
-        lastFixElapsedMs = nowElapsedMs
+        lastPosElapsedMs = fixElapsedMs
+        if (hasNewAlt) {
+            lastAltM = finalMslAltM
+            lastAltElapsedMs = fixElapsedMs
+        }
 
         val statusLabel = when {
             isSim -> "SIMULATOR ACTIVE"
@@ -662,7 +813,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 maxSpeedMs = max(it.maxSpeedMs, smoothedSpeed),
                 wgsAltM = finalWgsAltM,
                 mslAltM = finalMslAltM,
-                geoidOffsetM = geoidN,
+                geoidOffsetM = effectiveGeoidN,
                 maxAltM = if (hasAltitude) max(it.maxAltM, finalMslAltM) else it.maxAltM,
                 vsiFpm = newVsiFpm,
                 trackDeg = finalTrack,

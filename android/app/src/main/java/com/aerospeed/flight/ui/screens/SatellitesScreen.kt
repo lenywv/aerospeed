@@ -2,6 +2,7 @@ package com.aerospeed.flight.ui.screens
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,6 +11,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -20,12 +26,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.Constellation
 import com.aerospeed.flight.data.SatelliteInfo
 import com.aerospeed.flight.data.TelemetryState
+import com.aerospeed.flight.service.FlightTrackingService
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
 import kotlin.math.cos
@@ -39,6 +47,7 @@ import kotlin.math.sin
 @Composable
 fun SatellitesScreen(telemetry: TelemetryState) {
     val colors = LocalCockpitColors.current
+    val context = LocalContext.current
 
     Column(
         modifier = Modifier
@@ -55,6 +64,35 @@ fun SatellitesScreen(telemetry: TelemetryState) {
                 SubMetric("ACCURACY", if (telemetry.hasFix) "±${telemetry.gpsAccuracyM.roundToInt()}m" else "---")
                 val constCount = telemetry.satellites.filter { it.usedInFix }.map { it.constellation }.distinct().size
                 SubMetric("SYSTEMS", constCount.toString())
+            }
+            if (!telemetry.isSimulating) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = telemetry.gpsStatusLabel,
+                        style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = {
+                            FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_RESTART_GPS)
+                            Toast.makeText(context, "Restarting GPS search...", Toast.LENGTH_SHORT).show()
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accentSoft,
+                            contentColor = colors.accent
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("RESTART GPS", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                    }
+                }
             }
         }
 

@@ -26,10 +26,13 @@ import kotlinx.coroutines.withContext
 import java.util.Collections
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.*
 
@@ -59,11 +62,16 @@ class MapDownloadManager(
     private val _status = MutableStateFlow(MapPackStatus())
     val status: StateFlow<MapPackStatus> = _status.asStateFlow()
 
-    // Fast in-memory LRU cache for offline tile Bitmaps (zero disk I/O on UI thread!)
+    // Fast in-memory LRU cache for offline tile Bitmaps (KB-bounded, zero disk I/O on UI thread!)
     private val decodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val tileMemCache = object : LruCache<String, Bitmap>(96) {}
+    private val tileMemCache = object : LruCache<String, Bitmap>(
+        min(16 * 1024, (Runtime.getRuntime().maxMemory() / 1024L / 10L).toInt().coerceAtLeast(4 * 1024))
+    ) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
     private val inFlightDecodes = Collections.synchronizedSet(HashSet<String>())
-    private val missingTiles = Collections.synchronizedSet(HashSet<String>())
+    private val missingTiles = LruCache<String, Boolean>(2048)
+    private val cacheGeneration = AtomicInteger(0)
 
     private val _tileRevision = MutableStateFlow(0)
     val tileRevision: StateFlow<Int> = _tileRevision.asStateFlow()
@@ -74,6 +82,9 @@ class MapDownloadManager(
         private const val URL_BORDERS_50M = "$NE_BASE/cultural/ne_50m_admin_0_boundary_lines_land.json"
         private const val URL_LAKES_50M = "$NE_BASE/physical/ne_50m_lakes.json"
         private const val URL_CITIES_50M = "$NE_BASE/cultural/ne_50m_populated_places_simple.json"
+        private const val MAX_GEOJSON_BYTES = 15 * 1024 * 1024
+        private const val MAX_TILE_BYTES = 512 * 1024
+        private val CARTO_SHARDS = arrayOf("a", "b", "c", "d")
     }
 
     fun refreshStatus() {
@@ -149,6 +160,17 @@ class MapDownloadManager(
                 )
             }
 
+            val landTmp = File(mapsDir, "hd_land_50m.json.tmp")
+            val bordersTmp = File(mapsDir, "hd_borders_50m.json.tmp")
+            val lakesTmp = File(mapsDir, "hd_lakes_50m.json.tmp")
+            val citiesTmp = File(mapsDir, "hd_cities_50m.json.tmp")
+            val staged = listOf(
+                landTmp to File(mapsDir, "hd_land_50m.json"),
+                bordersTmp to File(mapsDir, "hd_borders_50m.json"),
+                lakesTmp to File(mapsDir, "hd_lakes_50m.json"),
+                citiesTmp to File(mapsDir, "hd_cities_50m.json")
+            )
+
             try {
                 // 1. Land 50m
                 val landRaw = fetchText(URL_LAND_50M)
@@ -158,7 +180,7 @@ class MapDownloadManager(
                 }
                 _status.update { it.copy(downloadLabel = "Compacting coastlines...", downloadProgress = 0.25f) }
                 val landRings = extractGeoJsonCoords(landRaw, isLineOnly = false, minPoints = 4)
-                File(mapsDir, "hd_land_50m.json").writeText(landRings.toString())
+                landTmp.writeText(landRings.toString())
 
                 // 2. Country Borders 50m
                 _status.update { it.copy(downloadLabel = "Downloading country borders...", downloadProgress = 0.45f) }
@@ -168,7 +190,7 @@ class MapDownloadManager(
                     return@withLock
                 }
                 val borderLines = extractGeoJsonCoords(bordersRaw, isLineOnly = true, minPoints = 2)
-                File(mapsDir, "hd_borders_50m.json").writeText(borderLines.toString())
+                bordersTmp.writeText(borderLines.toString())
 
                 // 3. Lakes 50m
                 _status.update { it.copy(downloadLabel = "Downloading lakes & inland seas...", downloadProgress = 0.65f) }
@@ -178,7 +200,7 @@ class MapDownloadManager(
                     return@withLock
                 }
                 val lakeRings = extractGeoJsonCoords(lakesRaw, isLineOnly = false, minPoints = 4)
-                File(mapsDir, "hd_lakes_50m.json").writeText(lakeRings.toString())
+                lakesTmp.writeText(lakeRings.toString())
 
                 // 4. World Cities 50m
                 _status.update { it.copy(downloadLabel = "Downloading 1,200+ world cities...", downloadProgress = 0.82f) }
@@ -188,7 +210,15 @@ class MapDownloadManager(
                     return@withLock
                 }
                 val citiesArr = extractCities(citiesRaw)
-                File(mapsDir, "hd_cities_50m.json").writeText(citiesArr.toString())
+                citiesTmp.writeText(citiesArr.toString())
+
+                // Commit all 4 staged files together only after full download & parse succeed
+                for ((tmp, target) in staged) {
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                }
 
                 assets.reloadHdMapPack()
                 _status.update {
@@ -213,6 +243,9 @@ class MapDownloadManager(
                     )
                 }
             } finally {
+                for ((tmp, _) in staged) {
+                    runCatching { if (tmp.exists()) tmp.delete() }
+                }
                 activeConnection.set(null)
                 if (_status.value.isDownloading) {
                     _status.update { it.copy(isDownloading = false, downloadLabel = "") }
@@ -245,10 +278,12 @@ class MapDownloadManager(
             val tileLayerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
             val totalDistKm = AviationMath.haversineMeters(dep.lat, dep.lon, arr.lat, arr.lon) / 1000.0
 
+            val maxAbsLat = max(abs(dep.lat), abs(arr.lat)).coerceAtMost(80.0)
+            val latScale = cos(Math.toRadians(maxAbsLat)).coerceAtLeast(0.25)
             val tileCoords = LinkedHashSet<Triple<Int, Int, Int>>()
             for (z in minZoom..maxZoom) {
                 val n = 1 shl z
-                val tileWidthKm = 40075.0 / n
+                val tileWidthKm = (40075.0 / n) * latScale
                 val steps = max(32, ceil(totalDistKm / (tileWidthKm * 0.45)).toInt()).coerceAtMost(600)
                 val arc = AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, steps)
                 val radius = if (z <= 5) 1 else 0
@@ -266,15 +301,17 @@ class MapDownloadManager(
             }
 
             // Cap at 650 tiles per click to be fast and polite to free tile servers
+            val capped = tileCoords.size > 650
             val limited = tileCoords.take(650)
-            downloadTiles(tileLayerKey, limited, "${dep.code}→${arr.code}")
+            downloadTiles(tileLayerKey, limited, "${dep.code}→${arr.code}", capped)
         }
     }
 
     private suspend fun downloadTiles(
         layerKey: String,
         tiles: List<Triple<Int, Int, Int>>,
-        label: String
+        label: String,
+        capped: Boolean = false
     ) {
         cancelFlag.set(false)
         _status.update {
@@ -304,12 +341,12 @@ class MapDownloadManager(
                         val urlStr = if (layerKey == "sat") {
                             "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
                         } else {
-                            "https://a.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
+                            val shard = CARTO_SHARDS[(x + y) and 3]
+                            "https://$shard.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
                         }
-                        val bytes = fetchBytes(urlStr)
-                        if (bytes != null && bytes.size > 100) {
-                            file.parentFile?.mkdirs()
-                            file.writeBytes(bytes)
+                        val bytes = fetchBytes(urlStr, MAX_TILE_BYTES, requireImage = true)
+                        if (bytes != null && bytes.size > 100 && isValidImageTileBytes(bytes)) {
+                            writeBytesAtomically(file, bytes)
                             missingTiles.remove("$layerKey/$z/$x/$y")
                             ok++
                         }
@@ -331,12 +368,13 @@ class MapDownloadManager(
                 }
             }
 
+            val capSuffix = if (capped) " (capped at 650)" else ""
             _status.update {
                 it.copy(
                     isDownloading = false,
                     downloadProgress = 1f,
                     downloadLabel = "",
-                    lastMessage = "Cached $ok/$total offline tiles for $label!"
+                    lastMessage = "Cached $ok/$total offline tiles for $label$capSuffix!"
                 )
             }
             refreshStatus()
@@ -362,10 +400,11 @@ class MapDownloadManager(
 
     suspend fun clearTileCache() = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
+            cacheGeneration.incrementAndGet()
             tilesDir.deleteRecursively()
             tilesDir.mkdirs()
             tileMemCache.evictAll()
-            missingTiles.clear()
+            missingTiles.evictAll()
             _tileRevision.update { it + 1 }
             _status.update { it.copy(lastMessage = "Cleared cached map tiles.") }
             refreshStatus()
@@ -377,24 +416,35 @@ class MapDownloadManager(
         val layerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
         val memKey = "$layerKey/$z/$x/$y"
         tileMemCache.get(memKey)?.let { return it }
-        if (missingTiles.contains(memKey)) return null
+        if (missingTiles.get(memKey) != null) return null
 
+        val gen = cacheGeneration.get()
         if (inFlightDecodes.add(memKey)) {
             decodeScope.launch {
                 try {
                     val file = tileFile(layerKey, z, x, y)
                     if (!file.exists()) {
-                        missingTiles.add(memKey)
+                        missingTiles.put(memKey, true)
                     } else {
-                        val opts = BitmapFactory.Options().apply {
-                            inPreferredConfig = Bitmap.Config.RGB_565
-                        }
-                        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
-                        if (bmp != null) {
-                            tileMemCache.put(memKey, bmp)
-                            _tileRevision.update { it + 1 }
+                        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+                        if (boundsOpts.outWidth !in 64..1024 || boundsOpts.outHeight !in 64..1024) {
+                            runCatching { file.delete() }
+                            missingTiles.put(memKey, true)
                         } else {
-                            missingTiles.add(memKey)
+                            val opts = BitmapFactory.Options().apply {
+                                inPreferredConfig = Bitmap.Config.RGB_565
+                            }
+                            val bmp = BitmapFactory.decodeFile(file.absolutePath, opts)
+                            if (bmp != null) {
+                                if (cacheGeneration.get() == gen) {
+                                    tileMemCache.put(memKey, bmp)
+                                    _tileRevision.update { it + 1 }
+                                }
+                            } else {
+                                runCatching { file.delete() }
+                                missingTiles.put(memKey, true)
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -424,25 +474,74 @@ class MapDownloadManager(
     }
 
     private fun fetchText(urlStr: String): String {
-        val bytes = fetchBytes(urlStr) ?: throw IllegalStateException("Empty response")
+        val bytes = fetchBytes(urlStr, MAX_GEOJSON_BYTES, requireImage = false)
+            ?: throw IllegalStateException("Empty or invalid response")
         return String(bytes, Charsets.UTF_8)
     }
 
-    private fun fetchBytes(urlStr: String): ByteArray? {
+    private fun fetchBytes(urlStr: String, maxBytes: Int, requireImage: Boolean = false): ByteArray? {
         val conn = URL(urlStr).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 25_000
         conn.setRequestProperty("User-Agent", "AeroSpeed-Android/${BuildConfig.VERSION_NAME}")
         activeConnection.set(conn)
         return try {
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.use { it.readBytes() }
-            } else {
-                null
+            if (conn.responseCode !in 200..299) return null
+            if (!conn.url.protocol.equals("https", ignoreCase = true)) return null
+            if (requireImage) {
+                val contentType = conn.contentType?.lowercase(Locale.ROOT)
+                if (contentType == null || !contentType.startsWith("image/")) return null
+            }
+            conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    if (cancelFlag.get()) return null
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, read)
+                }
+                out.toByteArray()
             }
         } finally {
             activeConnection.compareAndSet(conn, null)
             conn.disconnect()
+        }
+    }
+
+    private fun isValidImageTileBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 12) return false
+        val isPng = bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+        val isJpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+        val isWebp = bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        if (!isPng && !isJpeg && !isWebp) return false
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        return boundsOpts.outWidth in 64..1024 && boundsOpts.outHeight in 64..1024
+    }
+
+    private fun writeBytesAtomically(target: File, bytes: ByteArray) {
+        val parent = target.parentFile
+        parent?.mkdirs()
+        val tmp = File(parent, "${target.name}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } catch (e: Exception) {
+            runCatching { if (tmp.exists()) tmp.delete() }
+            throw e
         }
     }
 
@@ -501,6 +600,7 @@ class MapDownloadManager(
             val props = f.optJSONObject("properties") ?: continue
             val geom = f.optJSONObject("geometry") ?: continue
             val coords = geom.optJSONArray("coordinates") ?: continue
+            if (coords.length() < 2) continue
             val name = props.optString("name", "").ifBlank { props.optString("NAME", "") }
             if (name.isBlank()) continue
             val country = props.optString("adm0name", "").ifBlank { props.optString("ADM0NAME", "") }

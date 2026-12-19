@@ -527,7 +527,8 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 val timeLeftStr = if (remSec >= 0) AviationMath.formatRemainingHm(remSec) else "--:--"
                 val arrivalClock = if (remSec >= 0) {
                     val etaEpoch = System.currentTimeMillis() + remSec * 1000L
-                    "${AviationMath.formatClockWithOffset(etaEpoch, telemetry.arrAirport!!.tzOffsetMin)} ${telemetry.arrAirport.code}"
+                    val arr = telemetry.arrAirport!!
+                    "${AviationMath.formatClockForZone(etaEpoch, arr.tzId, arr.tzOffsetMin)} ${arr.code}"
                 } else "--:--"
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -641,7 +642,13 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 TelemetryStore.setRoute(apt, telemetry.arrAirport)
                 pickingDeparture = false
             },
-            onDismiss = { pickingDeparture = false }
+            onDismiss = { pickingDeparture = false },
+            onClear = if (telemetry.depAirport != null) {
+                {
+                    TelemetryStore.setRoute(null, telemetry.arrAirport)
+                    pickingDeparture = false
+                }
+            } else null
         )
     }
     if (pickingArrival) {
@@ -651,7 +658,13 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 TelemetryStore.setRoute(telemetry.depAirport, apt)
                 pickingArrival = false
             },
-            onDismiss = { pickingArrival = false }
+            onDismiss = { pickingArrival = false },
+            onClear = if (telemetry.arrAirport != null) {
+                {
+                    TelemetryStore.setRoute(telemetry.depAirport, null)
+                    pickingArrival = false
+                }
+            } else null
         )
     }
 }

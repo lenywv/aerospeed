@@ -66,7 +66,8 @@ data class Airport(
     val lon: Double,
     val elevationFt: Int,
     val tzOffsetMin: Int,
-    val aliases: String = ""
+    val aliases: String = "",
+    val tzId: String? = null
 )
 
 data class WorldCity(

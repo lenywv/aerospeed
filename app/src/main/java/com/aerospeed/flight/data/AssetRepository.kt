@@ -1,9 +1,15 @@
 package com.aerospeed.flight.data
 
 import android.content.Context
+import com.aerospeed.flight.service.DiagnosticsLogger
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * Loads ultra-lightweight bundled assets (~98 KB total in APK) AND optional
@@ -25,6 +31,9 @@ class AssetRepository(private val context: Context) {
         private set
     @Volatile var egm96Grid: Array<DoubleArray> = emptyArray()
         private set
+
+    private val _assetsRevision = MutableStateFlow(0)
+    val assetsRevision: StateFlow<Int> = _assetsRevision.asStateFlow()
 
     val activeLandPolygons: List<FloatArray>
         get() = if (hdLandPolygons.isNotEmpty()) hdLandPolygons else baseLandPolygons
@@ -57,7 +66,8 @@ class AssetRepository(private val context: Context) {
                 if (pts.size >= 6) polys.add(pts)
             }
             baseLandPolygons = polys
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("ASSETS", "Failed loading world_land_110m.json: ${e::class.java.simpleName}: ${e.message}")
             baseLandPolygons = emptyList()
         }
 
@@ -77,12 +87,14 @@ class AssetRepository(private val context: Context) {
                         lon = o.getDouble("lon"),
                         elevationFt = o.optInt("el", 100),
                         tzOffsetMin = o.optInt("tz", 0),
-                        aliases = o.optString("al", "")
+                        aliases = o.optString("al", ""),
+                        tzId = o.optString("tzId", "").ifBlank { null }
                     )
                 )
             }
             airports = list
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("ASSETS", "Failed loading airports.json: ${e::class.java.simpleName}: ${e.message}")
             airports = emptyList()
         }
 
@@ -95,9 +107,11 @@ class AssetRepository(private val context: Context) {
                 val row = vals.getJSONArray(r)
                 DoubleArray(row.length()) { c -> row.getDouble(c) }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("ASSETS", "Failed loading egm96_grid.json: ${e::class.java.simpleName}: ${e.message}")
             egm96Grid = emptyArray()
         }
+        _assetsRevision.update { it + 1 }
     }
 
     fun reloadHdMapPack() {
@@ -110,6 +124,7 @@ class AssetRepository(private val context: Context) {
         hdBorderLines = if (bordersFile.exists()) loadPackedRings(bordersFile) else emptyList()
         hdLakePolygons = if (lakesFile.exists()) loadPackedRings(lakesFile) else emptyList()
         hdCities = if (citiesFile.exists()) loadCities(citiesFile) else emptyList()
+        _assetsRevision.update { it + 1 }
     }
 
     fun hdPackSizeBytes(): Long {
@@ -130,7 +145,8 @@ class AssetRepository(private val context: Context) {
                 if (pts.size >= 4) out.add(pts)
             }
             out
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("ASSETS", "Failed reading packed rings ${file.name}: ${e::class.java.simpleName}")
             emptyList()
         }
     }
@@ -152,30 +168,31 @@ class AssetRepository(private val context: Context) {
                 )
             }
             out
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            DiagnosticsLogger.log("ASSETS", "Failed reading cities ${file.name}: ${e::class.java.simpleName}")
             emptyList()
         }
     }
 
     /**
      * Ranked fuzzy search across IATA code, city name, country, and aliases.
-     * Fixes the old "Dubai" -> "DUB (Dublin)" bug by matching full city/alias prefixes before substrings.
+     * Uses Locale.ROOT so Turkish/Azerbaijani locales match 'I'/'i' consistently.
      */
     fun searchAirports(query: String, limit: Int = 30): List<Airport> {
-        val q = query.trim().lowercase()
+        val q = query.trim().lowercase(Locale.ROOT)
         if (q.isEmpty()) return airports.take(limit)
 
         return airports.mapNotNull { apt ->
-            val code = apt.code.lowercase()
-            val name = apt.name.lowercase()
-            val country = apt.country.lowercase()
-            val aliases = apt.aliases.lowercase()
+            val code = apt.code.lowercase(Locale.ROOT)
+            val name = apt.name.lowercase(Locale.ROOT)
+            val country = apt.country.lowercase(Locale.ROOT)
+            val aliases = apt.aliases.lowercase(Locale.ROOT)
 
             val score = when {
                 code == q -> 100
                 name == q -> 95
                 name.startsWith(q) -> 90
-                aliases.split(" ").any { it.startsWith(q) } -> 85
+                aliases.startsWith(q) || aliases.contains(" $q") -> 85
                 code.startsWith(q) -> 80
                 name.contains(q) -> 70
                 aliases.contains(q) -> 65
@@ -191,7 +208,7 @@ class AssetRepository(private val context: Context) {
 
     fun findAirportByCode(code: String?): Airport? {
         if (code.isNullOrBlank()) return null
-        val up = code.trim().uppercase()
+        val up = code.trim().uppercase(Locale.ROOT)
         return airports.firstOrNull { it.code == up }
     }
 

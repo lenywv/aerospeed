@@ -22,17 +22,23 @@ import com.aerospeed.flight.data.Airport
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import java.time.Instant
+import java.time.ZoneId
+import java.util.Locale
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AirportPickerSheet(
     title: String,
     onSelect: (Airport) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onClear: (() -> Unit)? = null
 ) {
     val colors = LocalCockpitColors.current
+    val assetsRevision by TelemetryStore.assets.assetsRevision.collectAsState()
     var query by remember { mutableStateOf("") }
-    val results = remember(query) { TelemetryStore.assets.searchAirports(query, limit = 40) }
+    val results = remember(query, assetsRevision) { TelemetryStore.assets.searchAirports(query, limit = 40) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -43,6 +49,7 @@ fun AirportPickerSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 380.dp, max = 560.dp)
+                .imePadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 24.dp)
         ) {
@@ -54,8 +61,14 @@ fun AirportPickerSheet(
                 Text(
                     text = title,
                     style = monoStyle(13.sp, FontWeight.Bold, colors.accent),
-                    letterSpacing = 1.sp
+                    letterSpacing = 1.sp,
+                    modifier = Modifier.weight(1f)
                 )
+                if (onClear != null) {
+                    TextButton(onClick = onClear) {
+                        Text("CLEAR", style = monoStyle(11.sp, FontWeight.Bold, colors.red))
+                    }
+                }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = colors.textMuted)
                 }
@@ -136,11 +149,21 @@ fun AirportPickerSheet(
                                 style = monoStyle(11.sp, FontWeight.Normal, colors.textMuted)
                             )
                         }
-                        val tzHrs = apt.tzOffsetMin / 60.0
-                        val tzStr = if (tzHrs >= 0) {
-                            if (apt.tzOffsetMin % 60 == 0) "UTC+${tzHrs.toInt()}" else String.format("UTC+%.1f", tzHrs)
+                        val offsetMin = remember(apt.code, apt.tzId, apt.tzOffsetMin) {
+                            if (!apt.tzId.isNullOrBlank()) {
+                                runCatching {
+                                    ZoneId.of(apt.tzId).rules.getOffset(Instant.now()).totalSeconds / 60
+                                }.getOrDefault(apt.tzOffsetMin)
+                            } else apt.tzOffsetMin
+                        }
+                        val signChar = if (offsetMin >= 0) "+" else "-"
+                        val absMin = abs(offsetMin)
+                        val hrs = absMin / 60
+                        val mins = absMin % 60
+                        val tzStr = if (mins == 0) {
+                            String.format(Locale.US, "UTC%s%d", signChar, hrs)
                         } else {
-                            if (apt.tzOffsetMin % 60 == 0) "UTC${tzHrs.toInt()}" else String.format("UTC%.1f", tzHrs)
+                            String.format(Locale.US, "UTC%s%d:%02d", signChar, hrs, mins)
                         }
                         Text(
                             text = tzStr,

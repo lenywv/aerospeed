@@ -10,41 +10,46 @@ AeroSpeed is designed to respect your battery on long travel days and between fl
 
 * **15-second idle auto-stop:** When you leave the app and no flight log or demo simulation is active, background tracking stops automatically after **15 seconds**.
 * **Motion sensors pause in the background:** G-force sampling stops automatically whenever you switch away from AeroSpeed or lock the screen, and resumes when you return to the app.
-* **Instant Stop Tracking control:** Tap **Stop Tracking** right in the persistent notification — or **Stop Background Tracking** on the **Flights** tab — to shut tracking down immediately and keep it stopped until you explicitly start tracking again (by restarting GPS, starting a log, or launching the demo simulator).
+* **Instant Stop Tracking control:** Tap **Stop Tracking** right in the persistent notification (alongside a quick **Pause / Record** action) — or **STOP GPS** on **Cockpit** or **Flights** — to shut tracking down immediately and keep it stopped until you explicitly start tracking again.
 * **Background recording only when needed:** Tracking stays active in the background only while a flight is actively recording or a demo simulation is running. Swiping the app away while idle stops it cleanly.
-* **Long-haul display helpers:** Optional **Keep Screen Awake** and **OLED Dimmed Battery Saver** toggles live on the **Flights** tab for comfortable window-seat viewing.
+* **Long-haul display helpers:** Optional **Keep Screen Awake** and **OLED Dimmed Battery Saver** toggles live in the top-bar **Settings & Tools** sheet for comfortable window-seat viewing.
 
 ---
 
 ## App Tour
 
-AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display themes are included: **Cockpit** (dark cyan instrumentation) and **Night Red** (pure-black red lighting for dark cabins, toggled via the moon button in the top bar or in **Flights**).
+AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display themes are included: **Cockpit** (dark cyan instrumentation) and **Night Red** (pure-black red lighting for dark cabins, toggled inside the top-bar **Settings & Tools** sheet). The top bar also shows your flight phase, a live **REC** badge while recording (tap to open **Flights**), and a GPS accuracy pill (`OFF` when stopped; tap to open **Satellites**).
 
 ### Cockpit
-* **Ground Speed & Units:** Large live readout selectable between **KTS**, **KM/H**, **MPH**, and **GS MACH**, paired with a horizontal speed bar plus **MAX**, **AVG**, and companion Mach/knots metrics.
-* **Altitude & Vertical Speed:** Choose **FT**, **M**, or **FL** with a toggle between sea-level-adjusted altitude and raw satellite height, vertical speed indicator (**FT / MIN**), **MAX ALT**, and estimated standard-atmosphere outside air temperature (**ISA OAT**).
-* **Compass, Barometer & G-Force:** Live ground-track compass rose showing bearing to your destination when a route is set, cabin barometer pressure and equivalent cabin altitude on supported phones, live G-force readout with tap-to-reset min/max peaks, and session distance/duration.
-* **Route & Local ETA:** Search **197 airports** by IATA code, city, country, or alias (with a **CLEAR** button inside the picker and a quick swap button between **FROM** and **TO**). Shows great-circle progress, remaining nautical miles, time left, and destination **LOCAL ETA** adjusted for daylight saving time.
-* **Nearest Place & Profile Chart:** Displays the closest city or airport (tap to copy coordinates to the clipboard) and a live altitude/speed flight profile chart.
-* **Quick Actions:** One-tap **Record / Pause**, **Window HUD**, and **Demo Sim** buttons, plus a tap-to-restart GPS pill in the top bar.
+* **Ground Speed & Units:** Large live readout selectable between **KTS**, **KM/H**, **MPH**, and **MACH**, paired with a horizontal speed bar plus **MAX**, **AVG**, and companion **GS MACH** / knots metrics.
+* **Altitude & Vertical Speed:** Choose **FT**, **M**, or **FL** (sea-level geoid correction can be toggled in **Settings & Tools**), vertical speed indicator (**FT / MIN** while climbing or descending, **LEVEL** in cruise), **MAX ALT**, and estimated standard-atmosphere outside temperature (**OUTSIDE TEMP**).
+* **Primary Control Bar:** Elevated one-tap **RECORD / PAUSE**, **STOP GPS / START GPS** (with confirmation before stopping an active recording), and **HUD** buttons placed directly beneath altitude for quick access without scrolling.
+* **Route & Local ETA:** Search **197 airports** by IATA code, city, country, or alias (with a nearest-airport suggestion when locked, a **CLEAR** route button, and a swap button between **FROM** and **TO**). Shows great-circle progress, remaining distance, time left, and destination **LOCAL ETA** adjusted for daylight saving time.
+* **Compass, Barometer & G-Force:** Live ground-track compass rose showing bearing to your destination when a route is set, cabin barometer pressure and equivalent cabin altitude on supported phones, live G-force readout with tap-to-reset **MIN/MAX** peaks, and session distance/duration.
+* **Nearest Place & Profile Chart:** Displays the closest city or airport (tap to copy coordinates to the clipboard), a clickable satellite count chip opening **Satellites**, and a live altitude/speed flight profile chart.
+
+### Settings & Tools (Top-Bar Gear Button)
+* **Cockpit & Battery Preferences:** Full-row switches for **Keep Screen Awake**, **Night-Vision Red Cockpit**, **OLED Dimmed Battery Saver**, and **MSL Geoid Correction** (showing the active offset when locked).
+* **Demo Flight Simulator:** Start or stop the built-in simulated jet flight to test every screen from your desk (warns before saving & resetting an active live session).
+* **Diagnostics & Crash Log:** View size and share a rolling local log (capped at 200 KB) of service lifecycle, permission, GPS restart, and crash events — no coordinates or personal identifiers are recorded.
 
 ### Map
-* **Offline Moving Map:** Full-screen world map supporting three layers (**VECTOR**, **DARK MAP**, and **SATELLITE**), pinch-to-zoom and pan (`Z1.2`–`Z11.0`), zoom and recenter/follow-plane buttons, and a live **Day/Night Solar Terminator** toggle.
-* **Route & Trail Overlays:** Draws your dashed great-circle route arc, flown flight trail, rotating aircraft marker, airports, and (when installed) world city labels.
-* **Optional Offline Map Packs:** Tap **GET MAPS** (changes to **HD OK** once installed) on Wi-Fi before boarding to download:
+* **Offline Moving Map & Gestures:** Full-screen world map supporting three layers (**VECTOR**, **DARK MAP**, and **SATELLITE**) with smooth pinch-to-zoom, double-tap to zoom in, two-finger tap to zoom out, drag fling inertia, a **Fit Route** button, a recenter/follow-plane button, and a live **Day/Night Solar Terminator** toggle.
+* **Route, Trail & Replay Overlays:** Draws your dashed great-circle route arc, flown flight trail, rotating aircraft marker, airports, and (when installed) world city labels. Opening any saved flight from **Flights** replays its full track on the map with start/end markers and a **BACK TO LIVE** pill.
+* **Optional Offline Map Packs:** Layer tabs indicate when **Dark** or **Satellite** imagery isn't cached yet and offer quick **Download Route** or **Download This Area** prompts. Tap **MAPS** (changes to **HD OK** once installed) on Wi-Fi before boarding to manage:
   * **HD 50m World Vector Map** (~1.8 MB): sharper coastlines, country borders, lakes, and 1,200+ world cities.
-  * **Route Corridor Tile Packs (`Z3–Z7`):** cached **Dark** or **Satellite** imagery along your selected route (up to 650 tiles per download) that scales smoothly if you zoom past `Z7`. Any area without downloaded tiles automatically falls back to the offline vector map.
+  * **Current Area & Route Corridor Tile Packs (`Z3–Z7`):** cached **Dark** or **Satellite** imagery for the visible map region or along your selected route, with smooth scaling past `Z7` and automatic fallback to the offline vector map wherever tiles are absent.
+  * **Per-layer Storage Controls:** Inspect and clear **Dark** tiles, **Satellite** tiles, or the HD vector pack independently with confirmation prompts.
 
 ### Satellites
-* **Polar Sky Plot:** Live positions of satellites across **GPS**, **Galileo**, **GLONASS**, **BeiDou**, and **NavIC** (plus **QZSS** and **SBAS** when reported by your phone). Filled circles indicate satellites actively used in your position fix; outlined circles are tracked in view.
-* **Signal Quality (`C/N0`):** Summary strip (**IN FIX**, **IN VIEW**, **ACCURACY**, **SYSTEMS**) and color-coded signal strength bars in **dB-Hz**.
-* **Cold-Start Guide & Reset:** While waiting for an in-flight lock, displays elapsed search time and placement tips alongside a **Restart GPS** button.
+* **Polar Sky Plot:** Live positions of satellites across **GPS**, **Galileo**, **GLONASS**, **BeiDou**, and **NavIC** (plus **QZSS** and **SBAS** when reported by your phone), with a complete constellation legend. Filled circles indicate satellites actively used in your position fix; outlined circles are tracked in view.
+* **Signal Quality (`C/N0`):** Summary strip (**IN FIX**, **IN VIEW**, **ACCURACY**, **SYSTEMS**), a quick RF key (`≥25 dB-Hz` good), and color-coded signal strength bars showing the strongest satellites in view.
+* **Cold-Start Guide & Controls:** While actively searching for an in-flight lock, displays elapsed search time and placement tips alongside a **RESTART GPS** (or **START GPS** when stopped) button.
 
 ### Flights
-* **Flight Recorder:** Start or pause recording manually, start a **New Flight** (without losing saved history), or tap **Stop Background Tracking**. Real flights also auto-start recording once airborne above **75 kts** unless you pause manually.
-* **Preferences:** Toggles for **Keep Screen Awake**, **Night-Vision Red Cockpit**, and **OLED Dimmed Battery Saver**.
-* **Saved Flight Logbook:** Stores completed and in-progress flights on-device with route title (or flight number), date, distance, max speed, max altitude, duration, and a `SIM` tag for simulated runs. Share any recorded flight as a standard **GPX 1.1** file (including speed, heading, altitude, accuracy, satellite count, flight phase, and cabin pressure where available), or delete entries with confirmation.
-* **Optional Diagnostics Export:** Includes a **Share Debug Log (.txt)** button for troubleshooting a rolling local log (capped at 200 KB) of lifecycle, permission, GPS restart, and crash events — no coordinates or personal identifiers are recorded.
+* **Clean Flight Logbook First:** When idle, the **Saved Flight Logbook** appears right at the top with a compact GPS status strip underneath. While a flight is actively recording (or has recorded points), a compact **Active Flight** card appears above the list with **PAUSE / RECORD**, **NEW FLIGHT**, and **STOP GPS / START GPS** controls. Real flights also auto-start recording once airborne above **75 kts** unless paused manually.
+* **GPX 1.1 Import & Export:** Tap **IMPORT GPX** to bring in compatible `.gpx` tracks directly into your offline logbook, or tap **Share** on any flight to export a standard **GPX 1.1** file (including speed, heading, altitude, accuracy, satellite count, flight phase, and cabin pressure where available).
+* **Flight Detail Sheet & Map Replay:** Tap any saved flight card to inspect full stats (unit-consistent distance, max speed, max altitude, duration, G-force peaks, and point count) plus its altitude/speed profile chart, **VIEW ON MAP**, **EDIT ROUTE**, **EXPORT GPX**, and **DELETE** (protected while a flight is marked `LIVE`).
 
 ### Window HUD
 * **Night Window Reflection:** Pure-black high-contrast fullscreen display built to sit on a window ledge or reflect off aircraft glass at night.
@@ -56,21 +61,21 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 ## Quick Start
 
 ### Pre-Flight (on Wi-Fi / on the ground)
-1. Open AeroSpeed and allow **"While using the app"** location access (AeroSpeed never requests **"All the time"** background location) — plus notifications if you want the live status bar readout and quick **Stop Tracking** button.
+1. Open AeroSpeed and allow **"While using the app"** location access (AeroSpeed never requests **"All the time"** background location) — plus notifications if you want the live status bar readout with quick **Pause / Record** and **Stop Tracking** actions.
 2. *(Optional)* In **Cockpit**, pick your **FROM** and **TO** airports to enable the great-circle route, progress bar, and local ETA.
-3. *(Optional)* In **Map**, tap **GET MAPS** to download the **HD 50m World Vector Map** (~1.8 MB) and/or a **Dark** or **Satellite** route-corridor tile pack (`Z3–Z7`) for permanent offline viewing.
-4. *(Optional)* Try everything from your desk by tapping **Demo Sim** in **Cockpit**. Simulated flights are clearly tagged `SIM` and never overwrite real recorded flights.
+3. *(Optional)* In **Map**, tap **MAPS** to download the **HD 50m World Vector Map** (~1.8 MB) and/or cache **Dark** or **Satellite** imagery for your route corridor or current map area for permanent offline viewing.
+4. *(Optional)* Try everything from your desk by opening the top-bar **Settings & Tools** button and starting the **Demo Flight Simulator**. Simulated flights are clearly tagged `SIM` and never overwrite real recorded flights.
 
 ### In-Flight (Airplane Mode)
 1. Switch on **Airplane Mode** — satellite positioning is receive-only and continues working normally on modern Android devices.
 2. Hold or rest your phone flat against the window glass (away from the metal fuselage wall). Without cellular assistance, a first lock typically takes **1–3 minutes**.
 3. Open **Satellites** to watch signal bars climb above ~25 dB-Hz until the top-bar GPS badge turns green.
-4. Browse **Cockpit** or **Map**, or switch to **Window HUD** on night flights. Recording begins automatically once ground speed exceeds **75 kts** (or tap **Record** anytime).
+4. Browse **Cockpit** or **Map**, or tap **HUD** in **Cockpit** on night flights. Recording begins automatically once ground speed exceeds **75 kts** (or tap **RECORD** anytime).
 
 ### Post-Flight
-1. Open **Flights** to view your recorded trip summary.
-2. Tap the **Share** icon on a flight to export it as a **GPX 1.1** track file for viewing in compatible mapping, flight-review, or GIS apps.
-3. Tap **Stop Background Tracking** (or **Stop Tracking** in the notification) once you're off the plane — or simply leave the app idle and let it shut down after 15 seconds.
+1. Open **Flights** to review your recorded trip summary, tap any flight card to view its profile chart or edit its route, or tap the map icon to replay the track on **Map**.
+2. Tap **Share** on a flight to export it as a **GPX 1.1** track file, or tap **IMPORT GPX** to bring saved tracks back into your logbook.
+3. Tap **STOP GPS** (or **Stop Tracking** in the notification) once you're off the plane — or simply leave the app idle and let it shut down after 15 seconds.
 
 ---
 

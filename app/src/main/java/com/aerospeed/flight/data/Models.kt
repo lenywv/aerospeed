@@ -229,3 +229,11 @@ data class MapUiState(
     val zoomLevel: Double = 3.2,
     val followPlane: Boolean = true
 )
+
+@Immutable
+data class SavedFlightTrack(
+    val flight: FlightRecord,
+    val points: List<TrackPoint>,
+    val depAirport: Airport? = null,
+    val arrAirport: Airport? = null
+)

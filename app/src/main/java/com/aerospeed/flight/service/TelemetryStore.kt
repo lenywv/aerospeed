@@ -2,7 +2,9 @@ package com.aerospeed.flight.service
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Uri
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import com.aerospeed.flight.data.*
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -13,6 +15,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -65,6 +68,9 @@ object TelemetryStore {
 
     private val _savedFlights = MutableStateFlow<List<FlightRecord>>(emptyList())
     val savedFlights: StateFlow<List<FlightRecord>> = _savedFlights.asStateFlow()
+
+    private val _viewingSavedFlight = MutableStateFlow<SavedFlightTrack?>(null)
+    val viewingSavedFlight: StateFlow<SavedFlightTrack?> = _viewingSavedFlight.asStateFlow()
 
     // Pending DB batch flushed periodically on a single-threaded FIFO executor
     private val pendingDbPoints = mutableListOf<TrackPoint>()
@@ -186,6 +192,12 @@ object TelemetryStore {
                     prefs.edit().putBoolean(KEY_WAS_RECORDING, false).apply()
                 }
             }
+            // Clean up abandoned 0-point ghost flights while preserving any active session
+            val keepFlightId = _telemetry.value.activeFlightId
+            runCatching { db.deleteEmptyFlights(excludeFlightId = keepFlightId) }
+                .onFailure { err ->
+                    DiagnosticsLogger.log("DB", "deleteEmptyFlights (restore) failed: ${err::class.java.simpleName}: ${err.message}")
+                }
         } finally {
             prefsRestored = true
         }
@@ -481,6 +493,14 @@ object TelemetryStore {
         val future = dbExecutor.submit {
             if (flightId != null && batch.isNotEmpty()) {
                 writeBatchOnDbThread(flightId, batch, cur, curSensors)
+            }
+            if (!cur.isRecording) {
+                runCatching { db.deleteEmptyFlights(excludeFlightId = _telemetry.value.activeFlightId) }
+                    .onFailure { err ->
+                        DiagnosticsLogger.log("DB", "deleteEmptyFlights (flush) failed: ${err::class.java.simpleName}: ${err.message}")
+                    }
+            }
+            if ((flightId != null && batch.isNotEmpty()) || !cur.isRecording) {
                 refreshSavedFlightsSync()
             }
         }
@@ -553,6 +573,86 @@ object TelemetryStore {
                 smoothedEtaSpeedMs = 0.0
             )
         }
+        dbExecutor.execute {
+            runCatching { db.deleteEmptyFlights(excludeFlightId = _telemetry.value.activeFlightId) }
+                .onFailure { err ->
+                    DiagnosticsLogger.log("DB", "deleteEmptyFlights (reset) failed: ${err::class.java.simpleName}: ${err.message}")
+                }
+            refreshSavedFlightsSync()
+        }
+    }
+
+    fun openSavedFlightOnMap(flight: FlightRecord, onLoaded: () -> Unit) {
+        scope.launch {
+            flushPendingPointsBlocking()
+            val points = runCatching { db.getTrackPoints(flight.id) }.getOrDefault(emptyList())
+            val dep = assets.findAirportByCode(flight.depCode)
+            val arr = assets.findAirportByCode(flight.arrCode)
+            _viewingSavedFlight.value = SavedFlightTrack(
+                flight = flight,
+                points = points,
+                depAirport = dep,
+                arrAirport = arr
+            )
+            withContext(Dispatchers.Main) {
+                onLoaded()
+            }
+        }
+    }
+
+    fun clearViewingSavedFlight() {
+        _viewingSavedFlight.value = null
+        _mapUiState.update { it.copy(followPlane = true) }
+    }
+
+    fun updateSavedFlightRoute(flightId: Long, depCode: String?, arrCode: String?) {
+        val cleanDep = depCode?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanArr = arrCode?.trim()?.takeIf { it.isNotEmpty() }
+        dbExecutor.execute {
+            runCatching { db.updateFlightRoute(flightId, cleanDep, cleanArr) }
+                .onFailure { err ->
+                    DiagnosticsLogger.log("DB", "updateFlightRoute failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
+                }
+            refreshSavedFlightsSync()
+            val currentViewing = _viewingSavedFlight.value
+            if (currentViewing != null && currentViewing.flight.id == flightId) {
+                _viewingSavedFlight.value = currentViewing.copy(
+                    flight = currentViewing.flight.copy(depCode = cleanDep, arrCode = cleanArr),
+                    depAirport = assets.findAirportByCode(cleanDep),
+                    arrAirport = assets.findAirportByCode(cleanArr)
+                )
+            }
+        }
+    }
+
+    fun importGpxUri(context: Context, uri: Uri, onResult: (FlightRecord?) -> Unit) {
+        val appCtx = context.applicationContext
+        dbExecutor.execute {
+            val imported = runCatching {
+                val displayName = runCatching {
+                    appCtx.contentResolver.query(
+                        uri,
+                        arrayOf(OpenableColumns.DISPLAY_NAME),
+                        null,
+                        null,
+                        null
+                    )?.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+                    }
+                }.getOrNull()
+                appCtx.contentResolver.openInputStream(uri)?.use { input ->
+                    db.importGpxStream(input, displayName)
+                }
+            }.onFailure { err ->
+                DiagnosticsLogger.log("DB", "importGpxUri failed: ${err::class.java.simpleName}: ${err.message}")
+            }.getOrNull()
+            if (imported != null) {
+                refreshSavedFlightsSync()
+            }
+            scope.launch(Dispatchers.Main) {
+                onResult(imported)
+            }
+        }
     }
 
     fun refreshSavedFlights() {
@@ -562,6 +662,9 @@ object TelemetryStore {
     }
 
     fun deleteSavedFlight(flightId: Long) {
+        if (_viewingSavedFlight.value?.flight?.id == flightId) {
+            clearViewingSavedFlight()
+        }
         if (_telemetry.value.activeFlightId == flightId) {
             synchronized(pendingDbPoints) { pendingDbPoints.clear() }
             prefs.edit().putBoolean(KEY_WAS_RECORDING, false).apply()

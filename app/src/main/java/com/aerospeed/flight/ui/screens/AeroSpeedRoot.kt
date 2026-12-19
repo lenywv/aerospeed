@@ -275,7 +275,8 @@ fun AeroSpeedRoot(
                         )
                         AeroTab.FLIGHTS -> FlightsScreen(
                             telemetry = telemetry,
-                            onRequestLocationPermission = onRequestLocationPermission
+                            onRequestLocationPermission = onRequestLocationPermission,
+                            onOpenMap = { activeTabName = AeroTab.MAP.name }
                         )
                     }
                 }

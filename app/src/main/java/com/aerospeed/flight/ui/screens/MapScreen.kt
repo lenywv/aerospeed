@@ -117,6 +117,7 @@ fun MapScreen(telemetry: TelemetryState) {
     val tileRevision by TelemetryStore.maps.tileRevision.collectAsState()
     val assetsRevision by TelemetryStore.assets.assetsRevision.collectAsState()
     val uiState by TelemetryStore.mapUiState.collectAsState()
+    val viewingSaved by TelemetryStore.viewingSavedFlight.collectAsState()
 
     var showDownloadSheet by remember { mutableStateOf(false) }
     var confirmClearHdPack by remember { mutableStateOf(false) }
@@ -125,6 +126,21 @@ fun MapScreen(telemetry: TelemetryState) {
     var routePickerStep by remember { mutableStateOf<String?>(null) }
     var pendingDepAirport by remember { mutableStateOf<Airport?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    var lastFittedSavedFlightId by remember { mutableStateOf<Long?>(null) }
+    var wasViewingSaved by remember { mutableStateOf(false) }
+
+    val savedRouteArc = remember(
+        viewingSaved?.flight?.id,
+        viewingSaved?.depAirport?.code,
+        viewingSaved?.arrAirport?.code
+    ) {
+        val s = viewingSaved
+        if (s?.depAirport != null && s.arrAirport != null && s.depAirport.code != s.arrAirport.code) {
+            AviationMath.greatCircleArc(s.depAirport.lat, s.depAirport.lon, s.arrAirport.lat, s.arrAirport.lon, 96)
+        } else {
+            emptyList()
+        }
+    }
 
     val layerMode = uiState.layerMode
     val showTerminator = uiState.showTerminator
@@ -294,6 +310,57 @@ fun MapScreen(telemetry: TelemetryState) {
         job.invokeOnCompletion { if (activeAnimJob === job) activeAnimJob = null }
     }
 
+    fun fitLatLonPointsToCamera(points: List<Pair<Double, Double>>, durationMs: Int = 420) {
+        val w = currentCanvasSize.width.toDouble()
+        val h = currentCanvasSize.height.toDouble()
+        if (points.isEmpty() || w <= 0.0 || h <= 0.0) return
+        if (points.size == 1) {
+            val (lat, lon) = points[0]
+            localFollowPlane = false
+            animatePanAndZoom(
+                targetCx = AviationMath.lonToMercatorX(lon),
+                targetCy = AviationMath.latToMercatorY(lat),
+                targetZoom = 7.0.coerceIn(currentMinZoom, maxZoom),
+                durationMs = durationMs
+            )
+            return
+        }
+        val firstMx = AviationMath.lonToMercatorX(points.first().second)
+        var prevUnwrapped = firstMx
+        var minMx = firstMx
+        var maxMx = firstMx
+        var minMy = AviationMath.latToMercatorY(points.first().first)
+        var maxMy = minMy
+        for (i in 1 until points.size) {
+            val rawMx = AviationMath.lonToMercatorX(points[i].second)
+            var d = rawMx - prevUnwrapped
+            while (d > 0.5) d -= 1.0
+            while (d < -0.5) d += 1.0
+            val unwrapped = prevUnwrapped + d
+            prevUnwrapped = unwrapped
+            if (unwrapped < minMx) minMx = unwrapped
+            if (unwrapped > maxMx) maxMx = unwrapped
+            val my = AviationMath.latToMercatorY(points[i].first)
+            if (my < minMy) minMy = my
+            if (my > maxMy) maxMy = my
+        }
+        val spanMx = (maxMx - minMx).coerceAtLeast(0.002)
+        val spanMy = (maxMy - minMy).coerceAtLeast(0.002)
+        val padX = with(currentDensity) { 48.dp.toPx() }.toDouble()
+        val padTop = with(currentDensity) { 120.dp.toPx() }.toDouble()
+        val padBottom = with(currentDensity) { 128.dp.toPx() }.toDouble()
+        val availW = (w - 2.0 * padX).coerceAtLeast(100.0)
+        val availH = (h - padTop - padBottom).coerceAtLeast(100.0)
+        val fitWorldPx = min(availW / spanMx, availH / spanMy)
+        val targetZoom = (ln(fitWorldPx / currentTileBasePx) / ln(2.0)).coerceIn(currentMinZoom, maxZoom)
+        val targetWorldPx = currentTileBasePx * 2.0.pow(targetZoom)
+        val midMx = wrapMercatorX((minMx + maxMx) / 2.0)
+        val midMy = ((minMy + maxMy) / 2.0 + (padBottom - padTop) / (2.0 * targetWorldPx))
+            .coerceIn(0.05, 0.95)
+        localFollowPlane = false
+        animatePanAndZoom(midMx, midMy, targetZoom, durationMs = durationMs)
+    }
+
     fun triggerViewportDownload(layer: MapLayerMode) {
         val w = currentCanvasSize.width.toDouble().coerceAtLeast(360.0)
         val h = currentCanvasSize.height.toDouble().coerceAtLeast(640.0)
@@ -393,15 +460,43 @@ fun MapScreen(telemetry: TelemetryState) {
         }
     }
 
+    LaunchedEffect(viewingSaved?.flight?.id, canvasSize) {
+        val saved = viewingSaved
+        if (saved == null) {
+            lastFittedSavedFlightId = null
+            if (wasViewingSaved) {
+                wasViewingSaved = false
+                localFollowPlane = true
+            }
+            return@LaunchedEffect
+        }
+        wasViewingSaved = true
+        localFollowPlane = false
+        if (canvasSize.width > 0 && canvasSize.height > 0 && lastFittedSavedFlightId != saved.flight.id) {
+            lastFittedSavedFlightId = saved.flight.id
+            val fitPts = when {
+                saved.points.isNotEmpty() -> saved.points.map { it.lat to it.lon }
+                savedRouteArc.size >= 2 -> savedRouteArc
+                saved.depAirport != null -> listOf(saved.depAirport.lat to saved.depAirport.lon)
+                saved.arrAirport != null -> listOf(saved.arrAirport.lat to saved.arrAirport.lon)
+                else -> emptyList()
+            }
+            if (fitPts.isNotEmpty()) {
+                fitLatLonPointsToCamera(fitPts, durationMs = 380)
+            }
+        }
+    }
+
     LaunchedEffect(
         telemetry.lat,
         telemetry.lon,
         telemetry.hasFix,
         telemetry.isSimulating,
         telemetry.depAirport,
-        localFollowPlane
+        localFollowPlane,
+        viewingSaved
     ) {
-        if (!localFollowPlane) return@LaunchedEffect
+        if (!localFollowPlane || viewingSaved != null) return@LaunchedEffect
         val target = when {
             telemetry.hasFix || telemetry.isSimulating -> telemetry.lon to telemetry.lat
             telemetry.depAirport != null -> telemetry.depAirport.lon to telemetry.depAirport.lat
@@ -781,11 +876,12 @@ fun MapScreen(telemetry: TelemetryState) {
 
             // 6. Planned Great Circle Route Arc (antimeridian & wrap-seam safe)
             val wrapJumpThreshold = (worldPx * 0.45).toFloat()
-            if (telemetry.routeArc.size >= 2) {
+            val activeRouteArc = if (viewingSaved != null) savedRouteArc else telemetry.routeArc
+            if (activeRouteArc.size >= 2) {
                 reusablePath.rewind()
                 var prevX = Float.NaN
-                for (i in telemetry.routeArc.indices) {
-                    val (lat, lon) = telemetry.routeArc[i]
+                for (i in activeRouteArc.indices) {
+                    val (lat, lon) = activeRouteArc[i]
                     val pt = lonLatToScreen(lon, lat)
                     if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
                         reusablePath.moveTo(pt.x, pt.y)
@@ -850,8 +946,10 @@ fun MapScreen(telemetry: TelemetryState) {
                 nativeCanvas.drawText(text, x, y, labelPaint)
             }
 
-            val depCode = telemetry.depAirport?.code
-            val arrCode = telemetry.arrAirport?.code
+            val activeDepAirport = if (viewingSaved != null) viewingSaved?.depAirport else telemetry.depAirport
+            val activeArrAirport = if (viewingSaved != null) viewingSaved?.arrAirport else telemetry.arrAirport
+            val depCode = activeDepAirport?.code
+            val arrCode = activeArrAirport?.code
             val routeLabelSize = 11.dp.toPx()
             val routeLabelColor = colors.amber.toArgb()
             val routeDotRadius = 4.5.dp.toPx()
@@ -859,7 +957,7 @@ fun MapScreen(telemetry: TelemetryState) {
             val labelOffsetY = 3.dp.toPx()
 
             // Pass 1: Route endpoints (highest priority)
-            telemetry.depAirport?.let { apt ->
+            activeDepAirport?.let { apt ->
                 val pt = lonLatToScreen(apt.lon, apt.lat)
                 if (pt.x in -40f..(w + 40f) && pt.y in -20f..(h + 20f)) {
                     drawCircle(color = colors.amber, radius = routeDotRadius, center = pt)
@@ -873,7 +971,7 @@ fun MapScreen(telemetry: TelemetryState) {
                     )
                 }
             }
-            telemetry.arrAirport?.let { apt ->
+            activeArrAirport?.let { apt ->
                 if (apt.code != depCode) {
                     val pt = lonLatToScreen(apt.lon, apt.lat)
                     if (pt.x in -40f..(w + 40f) && pt.y in -20f..(h + 20f)) {
@@ -931,68 +1029,102 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
             }
 
-            // 8. Live Recorded Flight Trail (antimeridian & wrap-seam safe)
-            if (telemetry.liveTrail.size >= 2) {
-                reusablePath.rewind()
-                var prevX = Float.NaN
-                for (i in telemetry.liveTrail.indices) {
-                    val p = telemetry.liveTrail[i]
-                    val pt = lonLatToScreen(p.lon, p.lat)
-                    if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
-                        reusablePath.moveTo(pt.x, pt.y)
-                    } else {
-                        reusablePath.lineTo(pt.x, pt.y)
-                    }
-                    prevX = pt.x
-                }
-                drawPath(reusablePath, color = colors.accent, style = Stroke(width = 3.dp.toPx()))
-            }
-
-            // 9. Aircraft Icon + Range Ring
-            if (telemetry.hasFix || telemetry.isSimulating) {
-                val pos = lonLatToScreen(telemetry.lon, telemetry.lat)
-                drawCircle(
-                    color = colors.accent.copy(alpha = 0.25f),
-                    radius = 22.dp.toPx(),
-                    center = pos,
-                    style = Stroke(width = 1.2.dp.toPx())
-                )
-                rotate(degrees = (telemetry.trackDeg ?: 0.0).toFloat(), pivot = pos) {
-                    val s = 1.15.dp.toPx()
+            // 8. Saved Flight Replay Track OR Live Recorded Flight Trail (antimeridian & wrap-seam safe)
+            val savedSnapshot = viewingSaved
+            if (savedSnapshot != null) {
+                val pts = savedSnapshot.points
+                if (pts.size >= 2) {
                     reusablePath.rewind()
-                    reusablePath.apply {
-                        moveTo(pos.x, pos.y - 11 * s)
-                        lineTo(pos.x + 2 * s, pos.y - 3 * s)
-                        lineTo(pos.x + 11 * s, pos.y + 2 * s)
-                        lineTo(pos.x + 11 * s, pos.y + 5 * s)
-                        lineTo(pos.x + 2 * s, pos.y + 3 * s)
-                        lineTo(pos.x + 2 * s, pos.y + 8 * s)
-                        lineTo(pos.x + 5 * s, pos.y + 11 * s)
-                        lineTo(pos.x + 5 * s, pos.y + 13 * s)
-                        lineTo(pos.x, pos.y + 11.5f * s)
-                        lineTo(pos.x - 5 * s, pos.y + 13 * s)
-                        lineTo(pos.x - 5 * s, pos.y + 11 * s)
-                        lineTo(pos.x - 2 * s, pos.y + 8 * s)
-                        lineTo(pos.x - 2 * s, pos.y + 3 * s)
-                        lineTo(pos.x - 11 * s, pos.y + 5 * s)
-                        lineTo(pos.x - 11 * s, pos.y + 2 * s)
-                        lineTo(pos.x - 2 * s, pos.y - 3 * s)
-                        close()
+                    var prevX = Float.NaN
+                    for (i in pts.indices) {
+                        val p = pts[i]
+                        val pt = lonLatToScreen(p.lon, p.lat)
+                        if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
+                            reusablePath.moveTo(pt.x, pt.y)
+                        } else {
+                            reusablePath.lineTo(pt.x, pt.y)
+                        }
+                        prevX = pt.x
                     }
-                    drawPath(reusablePath, color = colors.textPrimary)
+                    drawPath(reusablePath, color = colors.accent, style = Stroke(width = 3.2.dp.toPx()))
+                }
+                if (pts.isNotEmpty()) {
+                    val startScreen = lonLatToScreen(pts.first().lon, pts.first().lat)
+                    drawCircle(color = Color.Black, radius = 7.dp.toPx(), center = startScreen)
+                    drawCircle(color = colors.green, radius = 5.dp.toPx(), center = startScreen)
+                    if (pts.size >= 2) {
+                        val endScreen = lonLatToScreen(pts.last().lon, pts.last().lat)
+                        drawCircle(color = Color.Black, radius = 7.dp.toPx(), center = endScreen)
+                        drawCircle(color = colors.red, radius = 5.dp.toPx(), center = endScreen)
+                    }
+                }
+            } else {
+                if (telemetry.liveTrail.size >= 2) {
+                    reusablePath.rewind()
+                    var prevX = Float.NaN
+                    for (i in telemetry.liveTrail.indices) {
+                        val p = telemetry.liveTrail[i]
+                        val pt = lonLatToScreen(p.lon, p.lat)
+                        if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
+                            reusablePath.moveTo(pt.x, pt.y)
+                        } else {
+                            reusablePath.lineTo(pt.x, pt.y)
+                        }
+                        prevX = pt.x
+                    }
+                    drawPath(reusablePath, color = colors.accent, style = Stroke(width = 3.dp.toPx()))
+                }
+
+                // 9. Aircraft Icon + Range Ring
+                if (telemetry.hasFix || telemetry.isSimulating) {
+                    val pos = lonLatToScreen(telemetry.lon, telemetry.lat)
+                    drawCircle(
+                        color = colors.accent.copy(alpha = 0.25f),
+                        radius = 22.dp.toPx(),
+                        center = pos,
+                        style = Stroke(width = 1.2.dp.toPx())
+                    )
+                    rotate(degrees = (telemetry.trackDeg ?: 0.0).toFloat(), pivot = pos) {
+                        val s = 1.15.dp.toPx()
+                        reusablePath.rewind()
+                        reusablePath.apply {
+                            moveTo(pos.x, pos.y - 11 * s)
+                            lineTo(pos.x + 2 * s, pos.y - 3 * s)
+                            lineTo(pos.x + 11 * s, pos.y + 2 * s)
+                            lineTo(pos.x + 11 * s, pos.y + 5 * s)
+                            lineTo(pos.x + 2 * s, pos.y + 3 * s)
+                            lineTo(pos.x + 2 * s, pos.y + 8 * s)
+                            lineTo(pos.x + 5 * s, pos.y + 11 * s)
+                            lineTo(pos.x + 5 * s, pos.y + 13 * s)
+                            lineTo(pos.x, pos.y + 11.5f * s)
+                            lineTo(pos.x - 5 * s, pos.y + 13 * s)
+                            lineTo(pos.x - 5 * s, pos.y + 11 * s)
+                            lineTo(pos.x - 2 * s, pos.y + 8 * s)
+                            lineTo(pos.x - 2 * s, pos.y + 3 * s)
+                            lineTo(pos.x - 11 * s, pos.y + 5 * s)
+                            lineTo(pos.x - 11 * s, pos.y + 2 * s)
+                            lineTo(pos.x - 2 * s, pos.y - 3 * s)
+                            close()
+                        }
+                        drawPath(reusablePath, color = colors.textPrimary)
+                    }
                 }
             }
         }
 
-        // Top Floating Map Controls Bar (>= 44.dp touch targets, clean on 360dp widths)
-        Row(
+        // Top Floating Map Controls Bar + Optional Saved Flight Banner (>= 44.dp touch targets, clean on 360dp widths)
+        Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
             // Layer Selector with per-layer readiness badge
             Box(
                 modifier = Modifier.weight(1f),
@@ -1081,13 +1213,55 @@ fun MapScreen(telemetry: TelemetryState) {
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = colors.accent, modifier = Modifier.size(15.dp))
+                    Icon(
+                        Icons.Default.CloudDownload,
+                        contentDescription = null,
+                        tint = colors.accent,
+                        modifier = Modifier.size(15.dp)
+                    )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
                         text = if (mapStatus.hasHdVectorPack) "HD OK" else "MAPS",
                         style = monoStyle(9.sp, FontWeight.ExtraBold, colors.accent),
                         maxLines = 1,
                         softWrap = false
+                    )
+                }
+            }
+            }
+
+            viewingSaved?.let { saved ->
+                val routeTitle = if (!saved.flight.depCode.isNullOrBlank() && !saved.flight.arrCode.isNullOrBlank()) {
+                    "${saved.flight.depCode} → ${saved.flight.arrCode}"
+                } else {
+                    "Flight #${saved.flight.id}"
+                }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(colors.surface.copy(alpha = 0.96f))
+                        .border(1.dp, colors.amber.copy(alpha = 0.8f), RoundedCornerShape(22.dp))
+                        .clickable {
+                            TelemetryStore.clearViewingSavedFlight()
+                        }
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        Icons.Default.History,
+                        contentDescription = null,
+                        tint = colors.amber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "VIEWING: $routeTitle • BACK TO LIVE",
+                        style = monoStyle(10.sp, FontWeight.ExtraBold, colors.textPrimary),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -1124,69 +1298,41 @@ fun MapScreen(telemetry: TelemetryState) {
                     stackOnActiveTarget = true
                 )
             }
-            if (telemetry.routeArc.size >= 2) {
+            val fitTargets: List<Pair<Double, Double>> = viewingSaved?.let { saved ->
+                when {
+                    saved.points.isNotEmpty() -> saved.points.map { it.lat to it.lon }
+                    savedRouteArc.size >= 2 -> savedRouteArc
+                    else -> emptyList()
+                }
+            } ?: telemetry.routeArc
+            val canFit = if (viewingSaved != null) fitTargets.isNotEmpty() else fitTargets.size >= 2
+            if (canFit) {
                 MapFab(icon = Icons.Default.ZoomOutMap, desc = "Fit route") {
-                    val route = telemetry.routeArc
-                    val w = currentCanvasSize.width.toDouble()
-                    val h = currentCanvasSize.height.toDouble()
-                    if (route.size >= 2 && w > 0.0 && h > 0.0) {
-                        val firstMx = AviationMath.lonToMercatorX(route.first().second)
-                        var prevUnwrapped = firstMx
-                        var minMx = firstMx
-                        var maxMx = firstMx
-                        var minMy = AviationMath.latToMercatorY(route.first().first)
-                        var maxMy = minMy
-                        for (i in 1 until route.size) {
-                            val rawMx = AviationMath.lonToMercatorX(route[i].second)
-                            var d = rawMx - prevUnwrapped
-                            while (d > 0.5) d -= 1.0
-                            while (d < -0.5) d += 1.0
-                            val unwrapped = prevUnwrapped + d
-                            prevUnwrapped = unwrapped
-                            if (unwrapped < minMx) minMx = unwrapped
-                            if (unwrapped > maxMx) maxMx = unwrapped
-                            val my = AviationMath.latToMercatorY(route[i].first)
-                            if (my < minMy) minMy = my
-                            if (my > maxMy) maxMy = my
-                        }
-                        val spanMx = (maxMx - minMx).coerceAtLeast(0.002)
-                        val spanMy = (maxMy - minMy).coerceAtLeast(0.002)
-                        val padX = with(currentDensity) { 48.dp.toPx() }.toDouble()
-                        val padTop = with(currentDensity) { 96.dp.toPx() }.toDouble()
-                        val padBottom = with(currentDensity) { 128.dp.toPx() }.toDouble()
-                        val availW = (w - 2.0 * padX).coerceAtLeast(100.0)
-                        val availH = (h - padTop - padBottom).coerceAtLeast(100.0)
-                        val fitWorldPx = min(availW / spanMx, availH / spanMy)
-                        val targetZoom = (ln(fitWorldPx / currentTileBasePx) / ln(2.0)).coerceIn(currentMinZoom, maxZoom)
-                        val targetWorldPx = currentTileBasePx * 2.0.pow(targetZoom)
-                        val midMx = wrapMercatorX((minMx + maxMx) / 2.0)
-                        val midMy = ((minMy + maxMy) / 2.0 + (padBottom - padTop) / (2.0 * targetWorldPx))
-                            .coerceIn(0.05, 0.95)
-                        localFollowPlane = false
-                        animatePanAndZoom(midMx, midMy, targetZoom, durationMs = 420)
-                    }
+                    fitLatLonPointsToCamera(fitTargets, durationMs = 420)
                 }
             }
-            MapFab(
-                icon = Icons.Default.MyLocation,
-                desc = "Recenter",
-                highlighted = localFollowPlane
-            ) {
-                localFollowPlane = true
-                val target = when {
-                    telemetry.hasFix || telemetry.isSimulating -> telemetry.lon to telemetry.lat
-                    telemetry.depAirport != null -> telemetry.depAirport.lon to telemetry.depAirport.lat
-                    else -> null
-                }
-                if (target != null) {
-                    animatePanAndZoom(
-                        targetCx = AviationMath.lonToMercatorX(target.first),
-                        targetCy = AviationMath.latToMercatorY(target.second),
-                        targetZoom = localZoom,
-                        durationMs = 300
-                    )
-                } else {
-                    syncCameraToStore()
+            if (viewingSaved == null) {
+                MapFab(
+                    icon = Icons.Default.MyLocation,
+                    desc = "Recenter",
+                    highlighted = localFollowPlane
+                ) {
+                    localFollowPlane = true
+                    val target = when {
+                        telemetry.hasFix || telemetry.isSimulating -> telemetry.lon to telemetry.lat
+                        telemetry.depAirport != null -> telemetry.depAirport.lon to telemetry.depAirport.lat
+                        else -> null
+                    }
+                    if (target != null) {
+                        animatePanAndZoom(
+                            targetCx = AviationMath.lonToMercatorX(target.first),
+                            targetCy = AviationMath.latToMercatorY(target.second),
+                            targetZoom = localZoom,
+                            durationMs = 300
+                        )
+                    } else {
+                        syncCameraToStore()
+                    }
                 }
             }
         }
@@ -1346,14 +1492,30 @@ fun MapScreen(telemetry: TelemetryState) {
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (localFollowPlane) "LOCKED" else "FREE PAN",
-                        style = monoStyle(10.sp, FontWeight.ExtraBold, if (localFollowPlane) colors.green else colors.amber),
+                        text = if (viewingSaved != null) "REPLAY" else if (localFollowPlane) "LOCKED" else "FREE PAN",
+                        style = monoStyle(
+                            10.sp,
+                            FontWeight.ExtraBold,
+                            if (viewingSaved != null) colors.amber else if (localFollowPlane) colors.green else colors.amber
+                        ),
                         maxLines = 1,
                         softWrap = false
                     )
                 }
 
-                if (telemetry.hasFix || telemetry.isSimulating) {
+                val savedHud = viewingSaved
+                if (savedHud != null) {
+                    val f = savedHud.flight
+                    val distStr = AviationMath.formatDistance(f.totalDistM, telemetry.speedUnit, 1)
+                    val durStr = AviationMath.formatDurationHms(f.elapsedSeconds)
+                    Text(
+                        text = "$distStr • $durStr • ${savedHud.points.size} PTS",
+                        style = monoStyle(10.sp, FontWeight.Bold, colors.amber),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else if (telemetry.hasFix || telemetry.isSimulating) {
                     val speedAltM = if (telemetry.hasAltitude) telemetry.activeAltM else 0.0
                     val speedVal = AviationMath.formatSpeed(telemetry.groundSpeedMs, telemetry.speedUnit, speedAltM)
                     val speedText = if (telemetry.speedUnit == SpeedUnit.MACH) {

@@ -18,6 +18,8 @@ import kotlinx.coroutines.launch
  */
 object TelemetryStore {
     private const val PREFS_NAME = "aerospeed_prefs_v3"
+    private const val KEY_LAST_RESET_MS = "last_explicit_reset_ms"
+    private const val RESUME_WINDOW_MS = 30L * 60_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -92,6 +94,38 @@ object TelemetryStore {
                 arrAirport = arr,
                 routeArc = arc
             )
+        }
+
+        // If the app crashed or was manually restarted mid-flight (without tapping NEW FLIGHT),
+        // restore the in-progress flight so live stats, trail, and SQLite log continue seamlessly.
+        val minEndMs = maxOf(
+            System.currentTimeMillis() - RESUME_WINDOW_MS,
+            prefs.getLong(KEY_LAST_RESET_MS, 0L)
+        )
+        val resumable = runCatching {
+            db.findResumableFlight(dep?.code, arr?.code, minEndMs)
+        }.getOrNull()
+        if (resumable != null && resumable.pointCount > 0) {
+            val recentPoints = runCatching { db.getTrackPoints(resumable.id).takeLast(900) }.getOrDefault(emptyList())
+            val profile = recentPoints
+                .filterIndexed { idx, _ -> idx % 2 == 0 }
+                .takeLast(240)
+                .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
+            _telemetry.update {
+                it.copy(
+                    activeFlightId = resumable.id,
+                    isRecording = true,
+                    maxSpeedMs = resumable.maxSpeedMs,
+                    maxAltM = resumable.maxAltM,
+                    totalDistanceM = resumable.totalDistM,
+                    elapsedSeconds = resumable.elapsedSeconds,
+                    recordedPointCount = resumable.pointCount,
+                    gMin = resumable.minG,
+                    gMax = resumable.maxG,
+                    liveTrail = recentPoints,
+                    profileSamples = profile
+                )
+            }
         }
     }
 
@@ -180,6 +214,34 @@ object TelemetryStore {
         synchronized(this) {
             val cur = _telemetry.value
             cur.activeFlightId?.let { return it }
+
+            if (!isSimulated) {
+                val minEndMs = maxOf(
+                    System.currentTimeMillis() - RESUME_WINDOW_MS,
+                    prefs.getLong(KEY_LAST_RESET_MS, 0L)
+                )
+                val resumable = runCatching {
+                    db.findResumableFlight(cur.depAirport?.code, cur.arrAirport?.code, minEndMs)
+                }.getOrNull()
+                if (resumable != null) {
+                    val recentPoints = runCatching { db.getTrackPoints(resumable.id).takeLast(900) }.getOrDefault(emptyList())
+                    _telemetry.update {
+                        it.copy(
+                            activeFlightId = resumable.id,
+                            maxSpeedMs = maxOf(it.maxSpeedMs, resumable.maxSpeedMs),
+                            maxAltM = maxOf(it.maxAltM, resumable.maxAltM),
+                            totalDistanceM = maxOf(it.totalDistanceM, resumable.totalDistM),
+                            elapsedSeconds = maxOf(it.elapsedSeconds, resumable.elapsedSeconds),
+                            recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
+                            gMin = minOf(it.gMin, resumable.minG),
+                            gMax = maxOf(it.gMax, resumable.maxG),
+                            liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail
+                        )
+                    }
+                    return resumable.id
+                }
+            }
+
             val newId = db.createFlight(cur.depAirport?.code, cur.arrAirport?.code, isSimulated)
             _telemetry.update { it.copy(activeFlightId = newId) }
             refreshSavedFlights()
@@ -259,6 +321,7 @@ object TelemetryStore {
     fun resetCurrentSession() {
         flushPendingPoints()
         synchronized(pendingDbPoints) { pendingDbPoints.clear() }
+        prefs.edit().putLong(KEY_LAST_RESET_MS, System.currentTimeMillis()).apply()
         _telemetry.update {
             it.copy(
                 isRecording = false,

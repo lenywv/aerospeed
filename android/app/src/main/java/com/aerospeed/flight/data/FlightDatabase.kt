@@ -137,27 +137,50 @@ class FlightDatabase(private val context: Context) :
             null
         ).use { c ->
             while (c.moveToNext()) {
-                out.add(
-                    FlightRecord(
-                        id = c.getLong(0),
-                        startTimeMs = c.getLong(1),
-                        endTimeMs = c.getLong(2),
-                        depCode = if (c.isNull(3)) null else c.getString(3),
-                        arrCode = if (c.isNull(4)) null else c.getString(4),
-                        maxSpeedMs = c.getDouble(5),
-                        maxAltM = c.getDouble(6),
-                        totalDistM = c.getDouble(7),
-                        elapsedSeconds = c.getLong(8),
-                        minG = c.getFloat(9),
-                        maxG = c.getFloat(10),
-                        pointCount = c.getInt(11),
-                        isSimulated = c.getInt(12) == 1
-                    )
-                )
+                out.add(readFlightRecord(c))
             }
         }
         return out
     }
+
+    /**
+     * Finds the most recent real flight updated after [minEndTimeMs] on a compatible route
+     * so an unexpected crash or OS kill mid-flight resumes the same log instead of fragmenting it.
+     */
+    fun findResumableFlight(
+        depCode: String?,
+        arrCode: String?,
+        minEndTimeMs: Long
+    ): FlightRecord? {
+        readableDatabase.rawQuery(
+            "SELECT id, start_time_ms, end_time_ms, dep_code, arr_code, max_speed_ms, max_alt_m, total_dist_m, elapsed_sec, min_g, max_g, point_count, is_simulated FROM flights WHERE is_simulated = 0 AND end_time_ms >= ? ORDER BY end_time_ms DESC LIMIT 1",
+            arrayOf(minEndTimeMs.toString())
+        ).use { c ->
+            if (!c.moveToFirst()) return null
+            val rec = readFlightRecord(c)
+            val routeCompatible =
+                (rec.depCode == depCode && rec.arrCode == arrCode) ||
+                    (rec.depCode.isNullOrBlank() && rec.arrCode.isNullOrBlank()) ||
+                    (depCode.isNullOrBlank() && arrCode.isNullOrBlank())
+            return if (routeCompatible) rec else null
+        }
+    }
+
+    private fun readFlightRecord(c: android.database.Cursor): FlightRecord = FlightRecord(
+        id = c.getLong(0),
+        startTimeMs = c.getLong(1),
+        endTimeMs = c.getLong(2),
+        depCode = if (c.isNull(3)) null else c.getString(3),
+        arrCode = if (c.isNull(4)) null else c.getString(4),
+        maxSpeedMs = c.getDouble(5),
+        maxAltM = c.getDouble(6),
+        totalDistM = c.getDouble(7),
+        elapsedSeconds = c.getLong(8),
+        minG = c.getFloat(9),
+        maxG = c.getFloat(10),
+        pointCount = c.getInt(11),
+        isSimulated = c.getInt(12) == 1
+    )
 
     fun getTrackPoints(flightId: Long): List<TrackPoint> {
         val out = mutableListOf<TrackPoint>()

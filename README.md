@@ -1,58 +1,55 @@
-# ✈️ AeroSpeed — In-Flight Offline GPS Tracker
+# AeroSpeed v3.0 — Offline In-Flight GPS Telemetry (Android)
 
-**AeroSpeed** is an offline aviation-grade GPS speedometer, altimeter, and flight recorder designed specifically for airline passengers to track real-time flight metrics while in **Airplane Mode** without any Wi-Fi or cellular internet.
-
----
-
-## 🌟 Key Features
-
-* **100% Offline (Zero Internet Required):** Powered by an offline Service Worker (`sw.js`). Once installed, it launches and runs in the air with zero connectivity.
-* **Aviation Glass Cockpit Display:**
-  * **Ground Speed:** Readouts in **Knots (KTS)** (aviation standard), **KM/H**, **MPH**, and **Mach number**.
-  * **Speed Tape Bar:** Dynamic Boeing/Airbus style visual speed tape.
-  * **Altimeter:** Displays altitude in **Feet (FT)**, **Meters (M)**, and **Flight Level (FL)** (e.g., `FL360` = 36,000 ft).
-  * **Vertical Speed Indicator (VSI):** Measures real-time climb and descent rates in **ft/min** with trend arrows.
-  * **Estimated Mach & Outside Air Temperature (OAT):** Computed using standard ISA atmospheric lapse rate models.
-* **Compass & Track Angle:** Dynamic rotating compass rose showing actual ground track bearing ($0^\circ - 360^\circ$).
-* **G-Force & Turbulence Detector:** Uses the phone's internal accelerometer to monitor instantaneous G-forces and turbulence bumps.
-* **Screen Wake Lock (Window Mode):** Automatically keeps your phone screen awake while resting against the window armrest.
-* **HUD Night Mode:** Flips the display horizontally so you can place the phone on the window ledge at night and view the speed reflected on the window.
-* **Flight Breadcrumb Trajectory:** Visualizes your flight path on an offline aviation canvas grid without needing online map tiles.
-* **1-Click GPX Export:** Saves your flight track with coordinates, altitude, speed, and timestamps as a standard `.gpx` file for Google Earth, ForeFlight, or Strava.
-* **Ground Simulator / Demo Mode:** Test all instruments and climb profiles right now while sitting at your desk!
+**AeroSpeed** is a native Kotlin / Jetpack Compose Android app built for airline passengers to track real-time ground speed, altitude, vertical speed, heading, route progress, ETA, and GNSS status while in **Airplane Mode** with no Wi-Fi or cellular connection.
 
 ---
 
-## 📱 How to Install on Android
+## Features
 
-### Option A: Local Wi-Fi (Fastest for testing)
-1. Ensure your PC and Android phone are connected to the same Wi-Fi network.
-2. Run the server on your PC:
-   ```bash
-   python serve.py
-   ```
-3. Look at the network URL printed in the terminal (e.g., `http://192.168.0.4:8080`).
-4. Open **Google Chrome** on your Android phone and visit that URL.
-5. Tap the three dots menu (**⋮**) in Chrome and tap **"Install app"** or **"Add to Home screen"**.
-6. The AeroSpeed icon will appear on your Android home screen and app drawer!
-
-### Option B: Free 1-Click Online Hosting (Install from anywhere)
-Because AeroSpeed is a static Progressive Web App (PWA), you can drop this folder into:
-* **GitHub Pages**
-* **Vercel** (`npx vercel`)
-* **Netlify** / **Cloudflare Pages**
-
-Once deployed, open the HTTPS link on your Android phone and tap **Install App**.
+* **Background 1 Hz GPS Foreground Service:** Keeps logging flight telemetry when the screen is locked, with safe Android 14+/15 foreground service promotion and `START_NOT_STICKY` lifecycle handling.
+* **Aviation Glass Cockpit:** Ground speed in **KTS**, **KM/H**, **MPH**, or **Mach** with a visual speed tape; altitude in **FT**, **M**, or **FL**; vertical speed indicator (VSI) in ft/min; ISA outside air temperature (OAT) estimate; and dynamic ground-track compass rose.
+* **Native MSL Altitude & Geoid Fallback:** Prefers Android 14+ native MSL altitude (`hasMslAltitude()`) and falls back to the bundled EGM96 15° geoid undulation grid offline.
+* **Cabin Multipath Filtering & GPS Restart:** Rejects degraded fixes and physically impossible horizontal/vertical teleport spikes using independent monotonic timestamps and tight-accuracy multi-fix resync guards, plus tap-to-restart GPS from the top bar and Satellites screen.
+* **Raw GNSS & Hardware Sensors:** Live satellite constellation and C/N0 signal view (`GnssStatus.Callback`), phone cabin barometric pressure altitude (`Sensor.TYPE_PRESSURE`), and smoothed accelerometer G-force tracking (`Sensor.TYPE_ACCELEROMETER`).
+* **Flight-Phase Detection:** Elevation-aware phase classification with VSI hysteresis and multi-fix dwell debouncing to prevent ground/airborne and climb/cruise/descent flicker.
+* **Offline Web Mercator Moving Map:** Ships with a lightweight bundled 110m vector world map, 197 airports, Great Circle route arc, solar terminator, and flight trail — plus optional Wi-Fi downloads for HD 50m vector packs and route-corridor tile packs (Carto Dark / Esri Satellite).
+* **OLED Window HUD:** Pure-black fullscreen display with vertical flip, horizontal mirror, and color modes for window reflection at night.
+* **Crash-Safe SQLite v2 Flight Logbook & GPX Export:** Auto-starts recording when airborne (> 75 kts), auto-resumes interrupted flights safely, serializes batch flushes, and exports GPX 1.1 files with `<h_acc>`, `<v_acc>`, `<sats>`, `<phase>`, `<alt_src>`, and `<cabin_hpa>` extensions. Sharing uses `*/*` with `ClipData` so messaging apps preserve the `.gpx` filename.
+* **Rolling In-App Diagnostics & Crash Logger:** Caps local `diagnostics.log` at ~200 KB (newline-trimmed, excluding coordinates and personal identifiers), captures uncaught crash stack traces synchronously, and provides a one-tap **Share Debug Log (.txt)** export on the Flights screen.
+* **Built-In Jet Demo Simulator:** Test instruments, map tracking, and GPX export from the ground without affecting real recorded flights.
 
 ---
 
-## ✈️ Tips for Tracking GPS on an Airplane
+## Repository Layout
 
-1. **Window Seat is Required:**
-   The metal and carbon-composite fuselage of commercial airliners blocks satellite radio signals. Place or hold your phone close to the window.
-2. **Keep Airplane Mode ON:**
-   GPS is a passive receiver that does not transmit radio waves. On modern Android versions, Airplane Mode keeps GPS active.
-3. **Wait for Satellite Lock (Cold Start):**
-   Without internet (A-GPS), downloading satellite ephemeris data directly from satellites can take **1 to 3 minutes**. Once locked, updates are instantaneous (1 Hz).
-4. **Civilian Speed Limits (COCOM Limits):**
-   Commercial flights cruise between **450–580 knots (500–650 mph)** at **30,000–42,000 feet**, which is well within civilian GPS limits.
+* `android/` — Native Android Gradle project (`com.aerospeed.flight`, minSdk 26, compileSdk/targetSdk 35, Kotlin + Jetpack Compose).
+* `.github/workflows/android-build.yml` — GitHub Actions CI running unit tests and building release APK artifacts.
+
+---
+
+## Build & Test
+
+From `android/`:
+
+```powershell
+# Windows (PowerShell)
+.\gradlew.bat testDebugUnitTest compileDebugKotlin --no-daemon
+.\gradlew.bat assembleRelease --no-daemon
+```
+
+```bash
+# Linux / macOS
+./gradlew testDebugUnitTest compileDebugKotlin --no-daemon
+./gradlew assembleRelease --no-daemon
+```
+
+On pushes touching `android/**` or `.github/workflows/android-build.yml`, GitHub Actions runs `testDebugUnitTest`, builds the release APK, and uploads `AeroSpeed-Android-APK` as a workflow artifact.
+
+---
+
+## In-Flight GPS Tips
+
+1. **Sit near a window:** Commercial aircraft fuselages attenuate satellite signals heavily; keep the phone close to the window for best C/N0 reception.
+2. **Airplane Mode is safe:** GPS is a receive-only radio and stays active in Airplane Mode on modern Android devices.
+3. **Allow "All the time" location:** Granting background location lets tracking continue reliably when switching apps or locking the screen.
+4. **Expect a longer cold start:** Without A-GPS over cellular/Wi-Fi, initial ephemeris acquisition can take 1–3 minutes before settling into 1 Hz updates.

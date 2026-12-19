@@ -182,6 +182,31 @@ class FlightDatabase(private val context: Context) :
         isSimulated = c.getInt(12) == 1
     )
 
+    fun getRecentTrackPoints(flightId: Long, limit: Int = 900): List<TrackPoint> {
+        val out = mutableListOf<TrackPoint>()
+        readableDatabase.rawQuery(
+            "SELECT lat, lon, msl_alt_m, wgs_alt_m, speed_ms, heading_deg, pressure_hpa, timestamp_ms FROM track_points WHERE flight_id = ? ORDER BY id DESC LIMIT ?",
+            arrayOf(flightId.toString(), limit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    TrackPoint(
+                        lat = c.getDouble(0),
+                        lon = c.getDouble(1),
+                        mslAltM = c.getDouble(2),
+                        wgsAltM = c.getDouble(3),
+                        speedMs = c.getDouble(4),
+                        headingDeg = c.getDouble(5),
+                        pressureHpa = if (c.isNull(6)) null else c.getFloat(6),
+                        timestampMs = c.getLong(7)
+                    )
+                )
+            }
+        }
+        out.reverse()
+        return out
+    }
+
     fun getTrackPoints(flightId: Long): List<TrackPoint> {
         val out = mutableListOf<TrackPoint>()
         readableDatabase.rawQuery(

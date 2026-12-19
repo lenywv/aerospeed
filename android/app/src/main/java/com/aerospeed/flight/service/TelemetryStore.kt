@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 object TelemetryStore {
     private const val PREFS_NAME = "aerospeed_prefs_v3"
     private const val KEY_LAST_RESET_MS = "last_explicit_reset_ms"
+    private const val KEY_WAS_RECORDING = "was_recording_active"
     private const val RESUME_WINDOW_MS = 30L * 60_000L
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -41,6 +42,7 @@ object TelemetryStore {
 
     // Pending DB batch flushed periodically (throttled, NEVER debounced!)
     private val pendingDbPoints = mutableListOf<TrackPoint>()
+    private val dbFlushLock = Any()
     private var lastDbFlushMs = 0L
 
     fun init(appContext: Context) {
@@ -56,9 +58,12 @@ object TelemetryStore {
 
             scope.launch {
                 assets.loadAll()
-                maps.refreshStatus()
                 restorePreferences()
                 refreshSavedFlights()
+            }
+            // Decouple tile directory scanning so it never delays assets/preferences/auto-resume
+            scope.launch {
+                maps.refreshStatus()
             }
         }
     }
@@ -96,35 +101,41 @@ object TelemetryStore {
             )
         }
 
-        // If the app crashed or was manually restarted mid-flight (without tapping NEW FLIGHT),
+        // If the app crashed or was manually restarted while actively recording (not paused/reset),
         // restore the in-progress flight so live stats, trail, and SQLite log continue seamlessly.
-        val minEndMs = maxOf(
-            System.currentTimeMillis() - RESUME_WINDOW_MS,
-            prefs.getLong(KEY_LAST_RESET_MS, 0L)
-        )
-        val resumable = runCatching {
-            db.findResumableFlight(dep?.code, arr?.code, minEndMs)
-        }.getOrNull()
-        if (resumable != null && resumable.pointCount > 0) {
-            val recentPoints = runCatching { db.getTrackPoints(resumable.id).takeLast(900) }.getOrDefault(emptyList())
-            val profile = recentPoints
-                .filterIndexed { idx, _ -> idx % 2 == 0 }
-                .takeLast(240)
-                .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
-            _telemetry.update {
-                it.copy(
-                    activeFlightId = resumable.id,
-                    isRecording = true,
-                    maxSpeedMs = resumable.maxSpeedMs,
-                    maxAltM = resumable.maxAltM,
-                    totalDistanceM = resumable.totalDistM,
-                    elapsedSeconds = resumable.elapsedSeconds,
-                    recordedPointCount = resumable.pointCount,
-                    gMin = resumable.minG,
-                    gMax = resumable.maxG,
-                    liveTrail = recentPoints,
-                    profileSamples = profile
-                )
+        synchronized(this) {
+            val cur = _telemetry.value
+            if (cur.activeFlightId != null || cur.isSimulating) return
+            if (!prefs.getBoolean(KEY_WAS_RECORDING, false)) return
+
+            val minEndMs = maxOf(
+                System.currentTimeMillis() - RESUME_WINDOW_MS,
+                prefs.getLong(KEY_LAST_RESET_MS, 0L)
+            )
+            val resumable = runCatching {
+                db.findResumableFlight(dep?.code, arr?.code, minEndMs)
+            }.getOrNull()
+            if (resumable != null && resumable.pointCount > 0) {
+                val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
+                val profile = recentPoints
+                    .filterIndexed { idx, _ -> idx % 2 == 0 }
+                    .takeLast(240)
+                    .map { ProfileSample(it.timestampMs, it.mslAltM, it.speedMs) }
+                _telemetry.update {
+                    if (it.activeFlightId != null || it.isSimulating) it else it.copy(
+                        activeFlightId = resumable.id,
+                        isRecording = true,
+                        maxSpeedMs = maxOf(it.maxSpeedMs, resumable.maxSpeedMs),
+                        maxAltM = maxOf(it.maxAltM, resumable.maxAltM),
+                        totalDistanceM = maxOf(it.totalDistanceM, resumable.totalDistM),
+                        elapsedSeconds = maxOf(it.elapsedSeconds, resumable.elapsedSeconds),
+                        recordedPointCount = maxOf(it.recordedPointCount, resumable.pointCount),
+                        gMin = minOf(it.gMin, resumable.minG),
+                        gMax = maxOf(it.gMax, resumable.maxG),
+                        liveTrail = if (it.liveTrail.isEmpty()) recentPoints else it.liveTrail,
+                        profileSamples = if (it.profileSamples.isEmpty()) profile else it.profileSamples
+                    )
+                }
             }
         }
     }
@@ -210,6 +221,13 @@ object TelemetryStore {
         _telemetry.update { it.copy(gMin = curG, gMax = curG) }
     }
 
+    fun setRecordingState(recording: Boolean) {
+        if (!_telemetry.value.isSimulating) {
+            prefs.edit().putBoolean(KEY_WAS_RECORDING, recording).apply()
+        }
+        _telemetry.update { it.copy(isRecording = recording) }
+    }
+
     fun ensureActiveFlightId(isSimulated: Boolean): Long {
         synchronized(this) {
             val cur = _telemetry.value
@@ -224,7 +242,7 @@ object TelemetryStore {
                     db.findResumableFlight(cur.depAirport?.code, cur.arrAirport?.code, minEndMs)
                 }.getOrNull()
                 if (resumable != null) {
-                    val recentPoints = runCatching { db.getTrackPoints(resumable.id).takeLast(900) }.getOrDefault(emptyList())
+                    val recentPoints = runCatching { db.getRecentTrackPoints(resumable.id, 900) }.getOrDefault(emptyList())
                     _telemetry.update {
                         it.copy(
                             activeFlightId = resumable.id,
@@ -250,11 +268,13 @@ object TelemetryStore {
     }
 
     fun queueRecordedPoint(point: TrackPoint, forceFlush: Boolean = false) {
+        val shouldFlush: Boolean
         synchronized(pendingDbPoints) {
             pendingDbPoints.add(point)
+            val now = System.currentTimeMillis()
+            shouldFlush = forceFlush || (now - lastDbFlushMs) >= 5000L || pendingDbPoints.size >= 10
         }
-        val now = System.currentTimeMillis()
-        if (forceFlush || (now - lastDbFlushMs) >= 5000L || pendingDbPoints.size >= 10) {
+        if (shouldFlush) {
             flushPendingPoints()
         }
     }
@@ -270,6 +290,51 @@ object TelemetryStore {
         }
         lastDbFlushMs = System.currentTimeMillis()
         scope.launch {
+            writeBatchSerialized(flightId, batch, cur)
+            refreshSavedFlights()
+        }
+    }
+
+    /** Synchronous serialized flush for GPX export and service shutdown. */
+    fun flushPendingPointsBlocking() {
+        val cur = _telemetry.value
+        val flightId = cur.activeFlightId
+        val batch: List<TrackPoint>
+        synchronized(pendingDbPoints) {
+            batch = if (flightId != null && pendingDbPoints.isNotEmpty()) {
+                ArrayList(pendingDbPoints).also { pendingDbPoints.clear() }
+            } else {
+                emptyList()
+            }
+        }
+        // Always acquire dbFlushLock so we wait for any in-flight async flush to commit first
+        synchronized(dbFlushLock) {
+            if (flightId != null && batch.isNotEmpty()) {
+                lastDbFlushMs = System.currentTimeMillis()
+                runCatching {
+                    db.appendPointsAndUpdateFlight(
+                        flightId = flightId,
+                        points = batch,
+                        depCode = cur.depAirport?.code,
+                        arrCode = cur.arrAirport?.code,
+                        maxSpeedMs = cur.maxSpeedMs,
+                        maxAltM = cur.maxAltM,
+                        totalDistM = cur.totalDistanceM,
+                        elapsedSec = cur.elapsedSeconds,
+                        minG = cur.gMin,
+                        maxG = cur.gMax,
+                        totalPointCount = cur.recordedPointCount
+                    )
+                }
+            }
+        }
+        if (batch.isNotEmpty()) {
+            refreshSavedFlights()
+        }
+    }
+
+    private fun writeBatchSerialized(flightId: Long, batch: List<TrackPoint>, cur: TelemetryState) {
+        synchronized(dbFlushLock) {
             runCatching {
                 db.appendPointsAndUpdateFlight(
                     flightId = flightId,
@@ -285,43 +350,16 @@ object TelemetryStore {
                     totalPointCount = cur.recordedPointCount
                 )
             }
-            refreshSavedFlights()
         }
-    }
-
-    /** Synchronous flush for GPX export on Dispatchers.IO so latest points are guaranteed in SQLite. */
-    fun flushPendingPointsBlocking() {
-        val cur = _telemetry.value
-        val flightId = cur.activeFlightId ?: return
-        val batch: List<TrackPoint>
-        synchronized(pendingDbPoints) {
-            if (pendingDbPoints.isEmpty()) return
-            batch = ArrayList(pendingDbPoints)
-            pendingDbPoints.clear()
-        }
-        lastDbFlushMs = System.currentTimeMillis()
-        runCatching {
-            db.appendPointsAndUpdateFlight(
-                flightId = flightId,
-                points = batch,
-                depCode = cur.depAirport?.code,
-                arrCode = cur.arrAirport?.code,
-                maxSpeedMs = cur.maxSpeedMs,
-                maxAltM = cur.maxAltM,
-                totalDistM = cur.totalDistanceM,
-                elapsedSec = cur.elapsedSeconds,
-                minG = cur.gMin,
-                maxG = cur.gMax,
-                totalPointCount = cur.recordedPointCount
-            )
-        }
-        refreshSavedFlights()
     }
 
     fun resetCurrentSession() {
         flushPendingPoints()
         synchronized(pendingDbPoints) { pendingDbPoints.clear() }
-        prefs.edit().putLong(KEY_LAST_RESET_MS, System.currentTimeMillis()).apply()
+        prefs.edit()
+            .putLong(KEY_LAST_RESET_MS, System.currentTimeMillis())
+            .putBoolean(KEY_WAS_RECORDING, false)
+            .apply()
         _telemetry.update {
             it.copy(
                 isRecording = false,
@@ -349,8 +387,15 @@ object TelemetryStore {
     }
 
     fun deleteSavedFlight(flightId: Long) {
+        if (_telemetry.value.activeFlightId == flightId) {
+            synchronized(pendingDbPoints) { pendingDbPoints.clear() }
+            prefs.edit().putBoolean(KEY_WAS_RECORDING, false).apply()
+            _telemetry.update { it.copy(activeFlightId = null, isRecording = false) }
+        }
         scope.launch {
-            db.deleteFlight(flightId)
+            synchronized(dbFlushLock) {
+                db.deleteFlight(flightId)
+            }
             refreshSavedFlights()
         }
     }

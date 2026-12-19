@@ -147,6 +147,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         DiagnosticsLogger.log("SVC", "onStartCommand action=${intent?.action ?: "null"} startId=$startId")
+        if (intent?.action == ACTION_STOP_SERVICE) {
+            stopTrackingService("action_stop")
+            return START_NOT_STICKY
+        }
         promoteToForegroundIfPermitted("Standby — Ready for GPS")
         when (intent?.action) {
             ACTION_START -> startGpsAndGnss()
@@ -155,16 +159,32 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             ACTION_START_SIM -> startSimulator()
             ACTION_STOP_SIM -> stopSimulator()
             ACTION_RESET -> resetSession()
-            ACTION_STOP_SERVICE -> {
-                TelemetryStore.flushPendingPointsBlocking()
-                stopSelf()
-                return START_NOT_STICKY
-            }
             null -> {
                 startGpsAndGnss()
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val cur = TelemetryStore.telemetry.value
+        if (!cur.isRecording && !cur.isSimulating) {
+            stopTrackingService("task_removed_idle")
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun stopTrackingService(reason: String) {
+        DiagnosticsLogger.log("SVC", "Stopping service reason=$reason")
+        stopSimulator(resetAfter = false)
+        TelemetryStore.flushPendingPointsBlocking()
+        TelemetryStore.setRecordingState(false)
+        TelemetryStore.updateTelemetry {
+            it.copy(isSimulating = false, gpsStatusLabel = "TRACKING STOPPED")
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        foregroundActive = false
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -238,6 +258,15 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val stopIntent = Intent(this, FlightTrackingService::class.java).apply {
+            action = ACTION_STOP_SERVICE
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("AeroSpeed Flight Telemetry")
@@ -245,6 +274,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pending)
+            .addAction(0, "Stop Tracking", stopPending)
             .build()
     }
 

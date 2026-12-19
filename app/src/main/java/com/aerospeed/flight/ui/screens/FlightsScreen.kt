@@ -159,6 +159,19 @@ fun FlightsScreen(telemetry: TelemetryState) {
                         Text("NEW FLIGHT", style = monoStyle(11.sp, FontWeight.Bold, colors.textPrimary))
                     }
                 }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_STOP_SERVICE)
+                        Toast.makeText(context, "Background GPS tracking stopped", Toast.LENGTH_SHORT).show()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null, tint = colors.red, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("STOP BACKGROUND TRACKING", style = monoStyle(11.sp, FontWeight.Bold, colors.textMuted))
+                }
             }
         }
 

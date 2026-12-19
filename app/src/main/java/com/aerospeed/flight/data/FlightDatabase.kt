@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
 import androidx.core.content.FileProvider
 import com.aerospeed.flight.BuildConfig
+import com.aerospeed.flight.service.DiagnosticsLogger
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -151,8 +152,12 @@ class FlightDatabase(private val context: Context) :
                 put("max_g", maxG)
                 put("point_count", totalPointCount)
             }
-            db.update("flights", fcv, "id = ?", arrayOf(flightId.toString()))
-            db.setTransactionSuccessful()
+            val updatedRows = db.update("flights", fcv, "id = ?", arrayOf(flightId.toString()))
+            if (updatedRows > 0) {
+                db.setTransactionSuccessful()
+            } else {
+                DiagnosticsLogger.log("DB", "Skipped batch commit for missing/deleted flightId=$flightId")
+            }
         } finally {
             db.endTransaction()
         }

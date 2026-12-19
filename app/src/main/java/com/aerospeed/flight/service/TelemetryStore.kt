@@ -2,7 +2,9 @@ package com.aerospeed.flight.service
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.SystemClock
 import com.aerospeed.flight.data.*
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -11,6 +13,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Central state coordinator shared by FlightTrackingService (background foreground service)
@@ -22,7 +26,10 @@ object TelemetryStore {
     private const val KEY_WAS_RECORDING = "was_recording_active"
     private const val RESUME_WINDOW_MS = 30L * 60_000L
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scopeErrorHandler = CoroutineExceptionHandler { _, throwable ->
+        DiagnosticsLogger.log("STORE", "Unhandled IO error: ${throwable::class.java.simpleName}: ${throwable.message}")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeErrorHandler)
 
     lateinit var assets: AssetRepository
         private set
@@ -40,9 +47,11 @@ object TelemetryStore {
     private val _savedFlights = MutableStateFlow<List<FlightRecord>>(emptyList())
     val savedFlights: StateFlow<List<FlightRecord>> = _savedFlights.asStateFlow()
 
-    // Pending DB batch flushed periodically (throttled, NEVER debounced!)
+    // Pending DB batch flushed periodically on a single-threaded FIFO executor
     private val pendingDbPoints = mutableListOf<TrackPoint>()
-    private val dbFlushLock = Any()
+    private val dbExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "AeroSpeed-DB").apply { isDaemon = true }
+    }
     private var lastDbFlushMs = 0L
 
     fun init(appContext: Context) {
@@ -293,8 +302,8 @@ object TelemetryStore {
         val shouldFlush: Boolean
         synchronized(pendingDbPoints) {
             pendingDbPoints.add(point)
-            val now = System.currentTimeMillis()
-            shouldFlush = forceFlush || (now - lastDbFlushMs) >= 5000L || pendingDbPoints.size >= 10
+            val now = SystemClock.elapsedRealtime()
+            shouldFlush = forceFlush || lastDbFlushMs == 0L || (now - lastDbFlushMs) >= 5000L || pendingDbPoints.size >= 10
         }
         if (shouldFlush) {
             flushPendingPoints()
@@ -309,74 +318,66 @@ object TelemetryStore {
             if (pendingDbPoints.isEmpty()) return
             batch = ArrayList(pendingDbPoints)
             pendingDbPoints.clear()
+            lastDbFlushMs = SystemClock.elapsedRealtime()
         }
-        lastDbFlushMs = System.currentTimeMillis()
-        scope.launch {
-            writeBatchSerialized(flightId, batch, cur)
-            refreshSavedFlights()
+        dbExecutor.execute {
+            writeBatchOnDbThread(flightId, batch, cur)
+            refreshSavedFlightsSync()
         }
     }
 
-    /** Synchronous serialized flush for GPX export and service shutdown. */
+    /** Synchronous FIFO barrier flush for GPX export and service shutdown. */
     fun flushPendingPointsBlocking() {
         val cur = _telemetry.value
         val flightId = cur.activeFlightId
         val batch: List<TrackPoint>
         synchronized(pendingDbPoints) {
             batch = if (flightId != null && pendingDbPoints.isNotEmpty()) {
+                lastDbFlushMs = SystemClock.elapsedRealtime()
                 ArrayList(pendingDbPoints).also { pendingDbPoints.clear() }
             } else {
                 emptyList()
             }
         }
-        // Always acquire dbFlushLock so we wait for any in-flight async flush to commit first
-        synchronized(dbFlushLock) {
+        val future = dbExecutor.submit {
             if (flightId != null && batch.isNotEmpty()) {
-                lastDbFlushMs = System.currentTimeMillis()
-                runCatching {
-                    db.appendPointsAndUpdateFlight(
-                        flightId = flightId,
-                        points = batch,
-                        depCode = cur.depAirport?.code,
-                        arrCode = cur.arrAirport?.code,
-                        maxSpeedMs = cur.maxSpeedMs,
-                        maxAltM = cur.maxAltM,
-                        totalDistM = cur.totalDistanceM,
-                        elapsedSec = cur.elapsedSeconds,
-                        minG = cur.gMin,
-                        maxG = cur.gMax,
-                        totalPointCount = cur.recordedPointCount
-                    )
-                }.onFailure { err ->
-                    DiagnosticsLogger.log("DB", "Blocking flush failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
-                }
+                writeBatchOnDbThread(flightId, batch, cur)
+                refreshSavedFlightsSync()
             }
         }
-        if (batch.isNotEmpty()) {
-            refreshSavedFlights()
+        runCatching {
+            future.get(5, TimeUnit.SECONDS)
+        }.onFailure { err ->
+            DiagnosticsLogger.log("DB", "Blocking flush barrier failed: ${err::class.java.simpleName}: ${err.message}")
         }
     }
 
-    private fun writeBatchSerialized(flightId: Long, batch: List<TrackPoint>, cur: TelemetryState) {
-        synchronized(dbFlushLock) {
-            runCatching {
-                db.appendPointsAndUpdateFlight(
-                    flightId = flightId,
-                    points = batch,
-                    depCode = cur.depAirport?.code,
-                    arrCode = cur.arrAirport?.code,
-                    maxSpeedMs = cur.maxSpeedMs,
-                    maxAltM = cur.maxAltM,
-                    totalDistM = cur.totalDistanceM,
-                    elapsedSec = cur.elapsedSeconds,
-                    minG = cur.gMin,
-                    maxG = cur.gMax,
-                    totalPointCount = cur.recordedPointCount
-                )
-            }.onFailure { err ->
-                DiagnosticsLogger.log("DB", "Async flush failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
-            }
+    private fun writeBatchOnDbThread(flightId: Long, batch: List<TrackPoint>, cur: TelemetryState) {
+        runCatching {
+            db.appendPointsAndUpdateFlight(
+                flightId = flightId,
+                points = batch,
+                depCode = cur.depAirport?.code,
+                arrCode = cur.arrAirport?.code,
+                maxSpeedMs = cur.maxSpeedMs,
+                maxAltM = cur.maxAltM,
+                totalDistM = cur.totalDistanceM,
+                elapsedSec = cur.elapsedSeconds,
+                minG = cur.gMin,
+                maxG = cur.gMax,
+                totalPointCount = cur.recordedPointCount
+            )
+        }.onFailure { err ->
+            DiagnosticsLogger.log("DB", "DB batch write failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
         }
+    }
+
+    private fun refreshSavedFlightsSync() {
+        runCatching { db.getAllFlights() }
+            .onSuccess { _savedFlights.value = it }
+            .onFailure { err ->
+                DiagnosticsLogger.log("DB", "getAllFlights failed: ${err::class.java.simpleName}: ${err.message}")
+            }
     }
 
     fun resetCurrentSession() {
@@ -406,9 +407,8 @@ object TelemetryStore {
     }
 
     fun refreshSavedFlights() {
-        scope.launch {
-            val list = db.getAllFlights()
-            _savedFlights.value = list
+        dbExecutor.execute {
+            refreshSavedFlightsSync()
         }
     }
 
@@ -418,11 +418,12 @@ object TelemetryStore {
             prefs.edit().putBoolean(KEY_WAS_RECORDING, false).apply()
             _telemetry.update { it.copy(activeFlightId = null, isRecording = false) }
         }
-        scope.launch {
-            synchronized(dbFlushLock) {
-                db.deleteFlight(flightId)
-            }
-            refreshSavedFlights()
+        dbExecutor.execute {
+            runCatching { db.deleteFlight(flightId) }
+                .onFailure { err ->
+                    DiagnosticsLogger.log("DB", "deleteFlight failed flightId=$flightId: ${err::class.java.simpleName}: ${err.message}")
+                }
+            refreshSavedFlightsSync()
         }
     }
 }

@@ -1050,7 +1050,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val wasRunning = simJob != null
         simJob?.cancel()
         simJob = null
-        TelemetryStore.flushPendingPoints()
+        if (wasRunning && resetAfter) {
+            TelemetryStore.flushPendingPoints()
+        }
         if (wasRunning) {
             DiagnosticsLogger.log("SIM", "Demo simulator stopped resetAfter=$resetAfter")
         }

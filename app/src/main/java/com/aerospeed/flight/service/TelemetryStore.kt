@@ -224,6 +224,17 @@ object TelemetryStore {
         }
     }
 
+    fun setSimRoute(dep: Airport?, arr: Airport?) {
+        val arc = if (dep != null && arr != null && dep.code != arr.code) {
+            AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, 96)
+        } else {
+            emptyList()
+        }
+        _telemetry.update {
+            it.copy(depAirport = dep, arrAirport = arr, routeArc = arc)
+        }
+    }
+
     fun swapRoute() {
         val cur = _telemetry.value
         setRoute(cur.arrAirport, cur.depAirport)

@@ -79,7 +79,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var pressureSensor: Sensor? = null
     private var accelSensor: Sensor? = null
 
-    private var foregroundActive = false
+    @Volatile private var foregroundActive = false
     private var locationUpdatesRegistered = false
     private var gnssRegistered = false
     private var gnssCallback: GnssStatus.Callback? = null
@@ -87,12 +87,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastAltM = Double.NaN
-    private var lastCallbackElapsedMs = 0L
+    @Volatile private var lastCallbackElapsedMs = 0L
     private var lastPosElapsedMs = 0L
     private var lastAltElapsedMs = 0L
     private var lastNearestLookupMs = 0L
     private var lastProfileSampleMs = 0L
-    private var lastNotifUpdateMs = 0L
+    @Volatile private var lastNotifUpdateMs = 0L
 
     // Coherent resync guards for cabin multipath horizontal & vertical jumps
     private var jumpCandidateLat = Double.NaN
@@ -122,6 +122,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     // Jobs
     private var timerJob: Job? = null
     private var simJob: Job? = null
+    private var simAppliedDefaultRoute = false
+    private var preSimDepAirport: Airport? = null
+    private var preSimArrAirport: Airport? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -329,6 +332,21 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         altCandidateTimeMs = 0L
         pendingPhase = null
         pendingPhaseCount = 0
+    }
+
+    private fun computeRealGpsStatusLabel(): String {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine) return "PRECISE LOCATION NEEDED"
+        val hasGpsProvider = runCatching {
+            locationManager.allProviders.contains(LocationManager.GPS_PROVIDER)
+        }.getOrDefault(false)
+        if (!hasGpsProvider) return "NO GPS HARDWARE"
+        val gpsEnabled = runCatching {
+            locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+        }.getOrDefault(false)
+        return if (gpsEnabled) "SEARCHING SATELLITES" else "GPS OFF IN SETTINGS"
     }
 
     private fun restartGpsAndGnss() {
@@ -573,6 +591,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     // --- SensorEventListener (Barometer + Accelerometer) ---
     override fun onSensorChanged(event: SensorEvent) {
+        if (TelemetryStore.telemetry.value.isSimulating) return
         when (event.sensor.type) {
             Sensor.TYPE_PRESSURE -> {
                 val hPa = event.values[0]
@@ -992,10 +1011,17 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         DiagnosticsLogger.log("SIM", "Demo simulator started")
 
         val cur = TelemetryStore.telemetry.value
+        preSimDepAirport = cur.depAirport
+        preSimArrAirport = cur.arrAirport
         val dep = cur.depAirport ?: TelemetryStore.assets.findAirportByCode("DEL")
         val arr = cur.arrAirport ?: TelemetryStore.assets.findAirportByCode("DXB")
-        if (dep != null && arr != null) {
-            TelemetryStore.setRoute(dep, arr)
+        if (cur.depAirport == null || cur.arrAirport == null) {
+            simAppliedDefaultRoute = true
+            if (dep != null && arr != null) {
+                TelemetryStore.setSimRoute(dep, arr)
+            }
+        } else {
+            simAppliedDefaultRoute = false
         }
 
         val arc = if (dep != null && arr != null) {
@@ -1050,26 +1076,35 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
                 // Simulated cabin pressure from simulated cabin altitude
                 val simPressureHpa = (1013.25 * (1.0 - (cabinAltFt / AviationMath.FT_PER_M) / 44330.77).pow(5.25588)).toFloat()
-                lastPressureHpa = simPressureHpa
-                TelemetryStore.updateTelemetry {
-                    it.copy(
-                        cabinPressureHpa = simPressureHpa,
-                        cabinAltFt = cabinAltFt,
-                        cabinVsiFpm = if (progress < 0.14) 420.0 else if (progress > 0.86) -360.0 else 0.0
+                val simCabinVsiFpm = if (progress < 0.14) 420.0 else if (progress > 0.86) -360.0 else 0.0
+                val geoidN = AviationMath.geoidUndulationMeters(lat1, lon1, TelemetryStore.assets.egm96Grid)
+                val wgsAlt = simAltM + geoidN
+                val spdMs = simSpeedKts / AviationMath.KTS_PER_MS
+                val nowEpoch = System.currentTimeMillis()
+                val nowElapsed = SystemClock.elapsedRealtime()
+
+                withContext(Dispatchers.Main) {
+                    if (!isActive || !TelemetryStore.telemetry.value.isSimulating) return@withContext
+                    lastPressureHpa = simPressureHpa
+                    TelemetryStore.updateTelemetry {
+                        it.copy(
+                            cabinPressureHpa = simPressureHpa,
+                            cabinAltFt = cabinAltFt,
+                            cabinVsiFpm = simCabinVsiFpm
+                        )
+                    }
+                    processPosition(
+                        lat = lat1,
+                        lon = lon1,
+                        wgsAltM = wgsAlt,
+                        speedMs = spdMs,
+                        bearingDeg = heading,
+                        accuracyM = 3.6f,
+                        epochMs = nowEpoch,
+                        fixElapsedMs = nowElapsed,
+                        isSim = true
                     )
                 }
-
-                val geoidN = AviationMath.geoidUndulationMeters(lat1, lon1, TelemetryStore.assets.egm96Grid)
-                processPosition(
-                    lat = lat1,
-                    lon = lon1,
-                    wgsAltM = simAltM + geoidN,
-                    speedMs = simSpeedKts / AviationMath.KTS_PER_MS,
-                    bearingDeg = heading,
-                    accuracyM = 3.6f,
-                    epochMs = System.currentTimeMillis(),
-                    isSim = true
-                )
                 idx++
                 delay(1000L)
             }
@@ -1080,6 +1115,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val wasRunning = simJob != null
         simJob?.cancel()
         simJob = null
+        if (resetAfter) {
+            TelemetryStore.updateTelemetry { it.copy(isSimulating = false) }
+        }
         if (wasRunning && resetAfter) {
             TelemetryStore.flushPendingPoints()
         }
@@ -1088,12 +1126,32 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
         if (resetAfter) {
             resetSession()
+            lastPressureHpa = null
+            lastCabinAltFt = null
+            lastCabinTimeMs = 0L
+            smoothedCabinVsiFpm = 0.0
+            if (simAppliedDefaultRoute) {
+                TelemetryStore.setSimRoute(preSimDepAirport, preSimArrAirport)
+                simAppliedDefaultRoute = false
+            }
+            preSimDepAirport = null
+            preSimArrAirport = null
+            val realStatus = computeRealGpsStatusLabel()
             TelemetryStore.updateTelemetry {
                 it.copy(
                     isSimulating = false,
                     hasFix = false,
                     hasAltitude = false,
-                    gpsStatusLabel = "SEARCHING SATELLITES",
+                    hasBarometer = (pressureSensor != null),
+                    cabinPressureHpa = null,
+                    cabinAltFt = null,
+                    cabinVsiFpm = 0.0,
+                    groundSpeedMs = 0.0,
+                    wgsAltM = 0.0,
+                    mslAltM = 0.0,
+                    trackDeg = null,
+                    nearestPlace = null,
+                    gpsStatusLabel = realStatus,
                     satellites = emptyList(),
                     satellitesInUse = 0,
                     satellitesInView = 0,

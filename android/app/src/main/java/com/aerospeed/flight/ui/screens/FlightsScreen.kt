@@ -86,9 +86,10 @@ fun FlightsScreen(telemetry: TelemetryState) {
                 return@launch
             }
             val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/gpx+xml"
+                type = "*/*"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, "AeroSpeed Flight Track GPX")
+                clipData = ClipData.newRawUri("AeroSpeed Flight Track GPX", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             runCatching {

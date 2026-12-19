@@ -8,6 +8,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 
 class DiagnosticsLoggerTest {
 
@@ -125,6 +128,130 @@ class DiagnosticsLoggerTest {
             assertTrue(lines[1].contains("[FLIGHT] Auto-started recording (>75 kts) flightId=1 spd=82kts"))
             assertFalse(lines[0].contains("perm_bg"))
             assertFalse(lines[1].contains("perm_bg"))
+        } finally {
+            writerField.set(DiagnosticsLogger, prevWriter)
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rollingLogWriterConcurrentStressKeepsTrimmedLinesIntact() {
+        val tempDir = Files.createTempDirectory("aerospeed_log_stress").toFile()
+        try {
+            val maxBytes = 2048L
+            val writer = RollingLogWriter(
+                file = File(tempDir, "diagnostics.log"),
+                maxBytes = maxBytes,
+                trimTargetBytes = 1024L
+            )
+            val linePattern = Regex("""^2026-12-19T12:00:00\.000Z \[W[0-7]\] seq=\d+ payload-0123456789$""")
+            val startGate = CountDownLatch(1)
+            val writersDone = AtomicBoolean(false)
+            val errors = ConcurrentLinkedQueue<Throwable>()
+
+            val writerThreads = (0 until 8).map { w ->
+                Thread({
+                    try {
+                        startGate.await()
+                        for (i in 0 until 40) {
+                            writer.appendLine("2026-12-19T12:00:00.000Z [W$w] seq=$i payload-0123456789")
+                        }
+                    } catch (t: Throwable) {
+                        errors.add(t)
+                    }
+                }, "LogStress-Writer-$w")
+            }
+
+            val readerThreads = (0 until 2).map { r ->
+                Thread({
+                    try {
+                        startGate.await()
+                        var reads = 0
+                        while (!writersDone.get() || reads < 5) {
+                            val size = writer.sizeBytes()
+                            val snapshot = writer.readText()
+                            if (size > maxBytes) {
+                                throw AssertionError("Concurrent sizeBytes() exceeded cap: $size > $maxBytes")
+                            }
+                            if (snapshot.isNotEmpty()) {
+                                if (!snapshot.endsWith("\n")) {
+                                    throw AssertionError("Concurrent readText() missing trailing newline")
+                                }
+                                for (line in snapshot.lineSequence().filter { it.isNotBlank() }) {
+                                    if (!linePattern.matches(line)) {
+                                        throw AssertionError("Corrupted concurrent log line: '$line'")
+                                    }
+                                }
+                            }
+                            reads++
+                            Thread.yield()
+                        }
+                    } catch (t: Throwable) {
+                        errors.add(t)
+                    }
+                }, "LogStress-Reader-$r")
+            }
+
+            (writerThreads + readerThreads).forEach { it.start() }
+            startGate.countDown()
+
+            writerThreads.forEach {
+                it.join(15_000L)
+                assertFalse("Writer thread ${it.name} did not finish", it.isAlive)
+            }
+            writersDone.set(true)
+            readerThreads.forEach {
+                it.join(15_000L)
+                assertFalse("Reader thread ${it.name} did not finish", it.isAlive)
+            }
+
+            assertTrue("Unexpected concurrent errors: $errors", errors.isEmpty())
+
+            val finalSize = writer.sizeBytes()
+            val finalText = writer.readText()
+            assertTrue("Expected final size <= $maxBytes bytes, got $finalSize", finalSize <= maxBytes)
+            assertTrue("Expected non-empty final output", finalText.isNotEmpty())
+            assertTrue("Expected newline-aligned final output", finalText.endsWith("\n"))
+
+            val nonBlankLines = finalText.lineSequence().filter { it.isNotBlank() }.toList()
+            assertTrue("Expected intact lines after concurrent trim", nonBlankLines.isNotEmpty())
+            for (line in nonBlankLines) {
+                assertTrue("Corrupted or partial final log line: '$line'", linePattern.matches(line))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun diagnosticsLoggerAsyncLogFlushesDeterministicallyOnGetLogSizeBytes() {
+        val tempDir = Files.createTempDirectory("aerospeed_logger_flush").toFile()
+        val writerField = DiagnosticsLogger::class.java.getDeclaredField("writer").apply {
+            isAccessible = true
+        }
+        val prevWriter = writerField.get(DiagnosticsLogger)
+        try {
+            val testWriter = RollingLogWriter(File(tempDir, "diagnostics.log"))
+            writerField.set(DiagnosticsLogger, testWriter)
+
+            val expectedCount = 25
+            for (i in 1..expectedCount) {
+                DiagnosticsLogger.log("SYNC", "async-burst-event-$i")
+            }
+
+            val size = DiagnosticsLogger.getLogSizeBytes()
+            assertTrue("Expected deterministic non-zero size after getLogSizeBytes() flush, got $size", size > 0L)
+            assertEquals(testWriter.sizeBytes(), size)
+
+            val text = testWriter.readText()
+            val lines = text.lineSequence().filter { it.isNotBlank() }.toList()
+            assertEquals("All async lines must be flushed before getLogSizeBytes() returns", expectedCount, lines.size)
+            for (i in 1..expectedCount) {
+                assertTrue(
+                    "Missing flushed line #$i in: ${lines[i - 1]}",
+                    lines[i - 1].endsWith("[SYNC] async-burst-event-$i")
+                )
+            }
         } finally {
             writerField.set(DiagnosticsLogger, prevWriter)
             tempDir.deleteRecursively()

@@ -174,43 +174,11 @@ class AssetRepository(private val context: Context) {
         }
     }
 
-    /**
-     * Ranked fuzzy search across IATA code, city name, country, and aliases.
-     * Uses Locale.ROOT so Turkish/Azerbaijani locales match 'I'/'i' consistently.
-     */
-    fun searchAirports(query: String, limit: Int = 30): List<Airport> {
-        val q = query.trim().lowercase(Locale.ROOT)
-        if (q.isEmpty()) return airports.take(limit)
+    fun searchAirports(query: String, limit: Int = 30): List<Airport> =
+        Companion.searchAirports(airports, query, limit)
 
-        return airports.mapNotNull { apt ->
-            val code = apt.code.lowercase(Locale.ROOT)
-            val name = apt.name.lowercase(Locale.ROOT)
-            val country = apt.country.lowercase(Locale.ROOT)
-            val aliases = apt.aliases.lowercase(Locale.ROOT)
-
-            val score = when {
-                code == q -> 100
-                name == q -> 95
-                name.startsWith(q) -> 90
-                aliases.startsWith(q) || aliases.contains(" $q") -> 85
-                code.startsWith(q) -> 80
-                name.contains(q) -> 70
-                aliases.contains(q) -> 65
-                country.startsWith(q) -> 55
-                country.contains(q) -> 45
-                else -> 0
-            }
-            if (score > 0) apt to score else null
-        }.sortedWith(compareByDescending<Pair<Airport, Int>> { it.second }.thenBy { it.first.code })
-            .take(limit)
-            .map { it.first }
-    }
-
-    fun findAirportByCode(code: String?): Airport? {
-        if (code.isNullOrBlank()) return null
-        val up = code.trim().uppercase(Locale.ROOT)
-        return airports.firstOrNull { it.code == up }
-    }
+    fun findAirportByCode(code: String?): Airport? =
+        Companion.findAirportByCode(airports, code)
 
     fun findNearestAirport(lat: Double, lon: Double, maxDistMeters: Double = 25_000.0): Airport? {
         var bestDistM = maxDistMeters
@@ -262,5 +230,45 @@ class AssetRepository(private val context: Context) {
             distanceNm = bestDistM / AviationMath.METERS_PER_NM,
             bearingFromPlace = AviationMath.cardinalShort(brgFromPlace)
         )
+    }
+
+    companion object {
+        /**
+         * Ranked fuzzy search across IATA code, city name, country, and aliases.
+         * Uses Locale.ROOT so Turkish/Azerbaijani locales match 'I'/'i' consistently.
+         */
+        fun searchAirports(airports: List<Airport>, query: String, limit: Int = 30): List<Airport> {
+            val q = query.trim().lowercase(Locale.ROOT)
+            if (q.isEmpty()) return airports.take(limit)
+
+            return airports.mapNotNull { apt ->
+                val code = apt.code.lowercase(Locale.ROOT)
+                val name = apt.name.lowercase(Locale.ROOT)
+                val country = apt.country.lowercase(Locale.ROOT)
+                val aliases = apt.aliases.lowercase(Locale.ROOT)
+
+                val score = when {
+                    code == q -> 100
+                    name == q -> 95
+                    name.startsWith(q) -> 90
+                    aliases.startsWith(q) || aliases.contains(" $q") -> 85
+                    code.startsWith(q) -> 80
+                    name.contains(q) -> 70
+                    aliases.contains(q) -> 65
+                    country.startsWith(q) -> 55
+                    country.contains(q) -> 45
+                    else -> 0
+                }
+                if (score > 0) apt to score else null
+            }.sortedWith(compareByDescending<Pair<Airport, Int>> { it.second }.thenBy { it.first.code })
+                .take(limit)
+                .map { it.first }
+        }
+
+        fun findAirportByCode(airports: List<Airport>, code: String?): Airport? {
+            if (code.isNullOrBlank()) return null
+            val up = code.trim().uppercase(Locale.ROOT)
+            return airports.firstOrNull { it.code == up }
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.aerospeed.flight
 
 import com.aerospeed.flight.data.Airport
+import com.aerospeed.flight.data.AssetRepository
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -295,9 +296,8 @@ class AirportsDataTest {
 
     @Test
     fun turkishLocaleAirportSearchAndCodeLookupUseLocaleRootSafely() {
-        // AssetRepository requires android.content.Context, so this verifies the exact
-        // Locale.ROOT normalization and scoring contract from AssetRepository.searchAirports()
-        // and AssetRepository.findAirportByCode() against all 197 real bundled airports.
+        // Exercises the real AssetRepository pure companion functions directly
+        // against all 197 bundled airports under a Turkish default locale.
         val airports = loadAirports()
         val prev = Locale.getDefault()
         Locale.setDefault(Locale("tr", "TR"))
@@ -307,37 +307,37 @@ class AirportsDataTest {
             assertEquals("ist", "IST".lowercase(Locale.ROOT))
 
             // Exact code lookup (uppercase Locale.ROOT)
-            assertEquals("IST", findAirportByCodeRoot(airports, "ist")?.code)
-            assertEquals("IST", findAirportByCodeRoot(airports, " IST ")?.code)
-            assertEquals("IXL", findAirportByCodeRoot(airports, "ixl")?.code)
-            assertEquals("DEL", findAirportByCodeRoot(airports, "del")?.code)
-            assertNull(findAirportByCodeRoot(airports, "   "))
-            assertNull(findAirportByCodeRoot(airports, "ZZZ"))
+            assertEquals("IST", AssetRepository.findAirportByCode(airports, "ist")?.code)
+            assertEquals("IST", AssetRepository.findAirportByCode(airports, " IST ")?.code)
+            assertEquals("IXL", AssetRepository.findAirportByCode(airports, "ixl")?.code)
+            assertEquals("DEL", AssetRepository.findAirportByCode(airports, "del")?.code)
+            assertNull(AssetRepository.findAirportByCode(airports, "   "))
+            assertNull(AssetRepository.findAirportByCode(airports, "ZZZ"))
 
             // Ranked search with Turkish-sensitive 'I'/'i' characters
-            val istLower = searchAirportsRoot(airports, "ist")
-            val istUpper = searchAirportsRoot(airports, "IST")
+            val istLower = AssetRepository.searchAirports(airports, "ist")
+            val istUpper = AssetRepository.searchAirports(airports, "IST")
             assertEquals("IST", istLower.firstOrNull()?.code)
             assertEquals("IST", istUpper.firstOrNull()?.code)
 
-            val istanbul = searchAirportsRoot(airports, "istanbul")
+            val istanbul = AssetRepository.searchAirports(airports, "istanbul")
             val istanbulCodes = istanbul.map { it.code }
             assertTrue("Expected IST in 'istanbul' results: $istanbulCodes", "IST" in istanbulCodes)
             assertTrue("Expected SAW in 'istanbul' results: $istanbulCodes", "SAW" in istanbulCodes)
             assertEquals("IST", istanbul.first().code)
 
-            val india = searchAirportsRoot(airports, "india")
+            val india = AssetRepository.searchAirports(airports, "india")
             assertTrue("Expected DEL in 'india' results", india.any { it.code == "DEL" })
 
             // Multi-word alias prefix scoring ("Indira" in DEL alias "New Delhi Indira Gandhi")
-            val indira = searchAirportsRoot(airports, "indira")
+            val indira = AssetRepository.searchAirports(airports, "indira")
             assertEquals("DEL", indira.firstOrNull()?.code)
 
-            val bombay = searchAirportsRoot(airports, "bombay")
+            val bombay = AssetRepository.searchAirports(airports, "bombay")
             assertEquals("BOM", bombay.firstOrNull()?.code)
 
-            assertEquals("IXL", searchAirportsRoot(airports, "ixl").firstOrNull()?.code)
-            assertEquals(30, searchAirportsRoot(airports, "   ", limit = 30).size)
+            assertEquals("IXL", AssetRepository.searchAirports(airports, "ixl").firstOrNull()?.code)
+            assertEquals(30, AssetRepository.searchAirports(airports, "   ", limit = 30).size)
         } finally {
             Locale.setDefault(prev)
         }
@@ -361,39 +361,5 @@ class AirportsDataTest {
                 tzId = (o["tzId"] as? String)?.ifBlank { null }
             )
         }
-    }
-
-    private fun searchAirportsRoot(airports: List<Airport>, query: String, limit: Int = 30): List<Airport> {
-        val q = query.trim().lowercase(Locale.ROOT)
-        if (q.isEmpty()) return airports.take(limit)
-
-        return airports.mapNotNull { apt ->
-            val code = apt.code.lowercase(Locale.ROOT)
-            val name = apt.name.lowercase(Locale.ROOT)
-            val country = apt.country.lowercase(Locale.ROOT)
-            val aliases = apt.aliases.lowercase(Locale.ROOT)
-
-            val score = when {
-                code == q -> 100
-                name == q -> 95
-                name.startsWith(q) -> 90
-                aliases.startsWith(q) || aliases.contains(" $q") -> 85
-                code.startsWith(q) -> 80
-                name.contains(q) -> 70
-                aliases.contains(q) -> 65
-                country.startsWith(q) -> 55
-                country.contains(q) -> 45
-                else -> 0
-            }
-            if (score > 0) apt to score else null
-        }.sortedWith(compareByDescending<Pair<Airport, Int>> { it.second }.thenBy { it.first.code })
-            .take(limit)
-            .map { it.first }
-    }
-
-    private fun findAirportByCodeRoot(airports: List<Airport>, code: String?): Airport? {
-        if (code.isNullOrBlank()) return null
-        val up = code.trim().uppercase(Locale.ROOT)
-        return airports.firstOrNull { it.code == up }
     }
 }

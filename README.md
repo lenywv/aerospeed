@@ -21,7 +21,7 @@ AeroSpeed is designed to respect your battery on long travel days and between fl
 AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display themes are included: **Cockpit** (dark cyan instrumentation) and **Night Red** (pure-black red lighting for dark cabins, toggled via the moon button in the top bar or in **Flights**).
 
 ### Cockpit
-* **Ground Speed & Units:** Large live readout selectable between **KTS**, **KM/H**, **MPH**, and **GS MACH**, paired with a visual speed tape bar plus **MAX**, **AVG**, and companion Mach/knots metrics.
+* **Ground Speed & Units:** Large live readout selectable between **KTS**, **KM/H**, **MPH**, and **GS MACH**, paired with a horizontal speed bar plus **MAX**, **AVG**, and companion Mach/knots metrics.
 * **Altitude & Vertical Speed:** Choose **FT**, **M**, or **FL** with a toggle between sea-level-adjusted altitude and raw satellite height, vertical speed indicator (**FT / MIN**), **MAX ALT**, and estimated standard-atmosphere outside air temperature (**ISA OAT**).
 * **Compass, Barometer & G-Force:** Live ground-track compass rose showing bearing to your destination when a route is set, cabin barometer pressure and equivalent cabin altitude on supported phones, live G-force readout with tap-to-reset min/max peaks, and session distance/duration.
 * **Route & Local ETA:** Search **197 airports** by IATA code, city, country, or alias (with a **CLEAR** button inside the picker and a quick swap button between **FROM** and **TO**). Shows great-circle progress, remaining nautical miles, time left, and destination **LOCAL ETA** adjusted for daylight saving time.
@@ -56,7 +56,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 ## Quick Start
 
 ### Pre-Flight (on Wi-Fi / on the ground)
-1. Open AeroSpeed and allow location access (and notifications if you want the live status bar readout and quick **Stop Tracking** button).
+1. Open AeroSpeed and allow **"While using the app"** location access (AeroSpeed never requests **"All the time"** background location) — plus notifications if you want the live status bar readout and quick **Stop Tracking** button.
 2. *(Optional)* In **Cockpit**, pick your **FROM** and **TO** airports to enable the great-circle route, progress bar, and local ETA.
 3. *(Optional)* In **Map**, tap **GET MAPS** to download the **HD 50m World Vector Map** (~1.8 MB) and/or a **Dark** or **Satellite** route-corridor tile pack (`Z3–Z7`) for permanent offline viewing.
 4. *(Optional)* Try everything from your desk by tapping **Demo Sim** in **Cockpit**. Simulated flights are clearly tagged `SIM` and never overwrite real recorded flights.
@@ -69,7 +69,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 
 ### Post-Flight
 1. Open **Flights** to view your recorded trip summary.
-2. Tap the **Share** icon on a flight to export it as a **GPX 1.1** track file for viewing in compatible mapping, flight-review, or GIS apps. *(GPX 1.1 is the currently supported flight export format; CSV and JSON export are not included yet.)*
+2. Tap the **Share** icon on a flight to export it as a **GPX 1.1** track file for viewing in compatible mapping, flight-review, or GIS apps.
 3. Tap **Stop Background Tracking** (or **Stop Tracking** in the notification) once you're off the plane — or simply leave the app idle and let it shut down after 15 seconds.
 
 ---
@@ -91,7 +91,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 * **Strict HTTPS-only optional downloads:** Unencrypted network connections are blocked. The app makes network requests **only** when you manually tap a download button in **Map → GET MAPS**.
 * **Privacy-safe diagnostics:** Optional debug log exports contain only app lifecycle, permission, GPS status, and crash details — never GPS coordinates or personal identifiers.
 
-AeroSpeed requests only these permissions (with GPS and barometer hardware both marked optional):
+AeroSpeed requests only these permissions (with GPS and barometer hardware both marked optional; granting **"While using the app"** location is all that is needed — **"All the time"** background location is not requested):
 
 | Permission | Why It Is Used |
 | :--- | :--- |
@@ -123,7 +123,7 @@ Run from the repository root:
 ```powershell
 # Windows (PowerShell)
 .\gradlew.bat testDebugUnitTest compileDebugKotlin --no-daemon
-.\gradlew.bat lintDebug --no-daemon
+.\gradlew.bat lintDebug lintRelease --no-daemon
 .\gradlew.bat assembleDebug --no-daemon
 .\gradlew.bat assembleRelease --no-daemon
 ```
@@ -131,7 +131,7 @@ Run from the repository root:
 ```bash
 # Linux / macOS
 ./gradlew testDebugUnitTest compileDebugKotlin --no-daemon
-./gradlew lintDebug --no-daemon
+./gradlew lintDebug lintRelease --no-daemon
 ./gradlew assembleDebug --no-daemon
 ./gradlew assembleRelease --no-daemon
 ```
@@ -149,13 +149,13 @@ To sign release builds persistently across local or CI runs, configure these val
 | `ANDROID_KEYSTORE_PASSWORD` | Release keystore password. |
 | `ANDROID_KEY_ALIAS` | Signing key alias inside the keystore. |
 | `ANDROID_KEY_PASSWORD` | Signing key password. |
-| `ANDROID_VERSION_CODE` *(optional)* | Optional integer override for `versionCode` (also supported via `-PversionCode=...`). |
+| `ANDROID_VERSION_CODE` *(optional)* | Optional integer override for `versionCode` (defaults to `3` locally, or `github.run_number` in CI; also supported via `-PversionCode=...`). |
 
 When signing secrets are not configured, Gradle falls back to the debug keystore (with a CI warning), which is not upgrade-compatible across separate CI builds.
 
-On pushes and pull requests to `main` touching Android/Gradle files or the workflow (and on manual `workflow_dispatch`), `.github/workflows/android-build.yml`:
-1. Checks out the repository using a SHA-256-compatible `git clone` / `checkout` flow.
-2. Runs `./gradlew testDebugUnitTest lintDebug --no-daemon`.
+On pushes and pull requests to `main` touching Android/Gradle files or the workflow (and on manual `workflow_dispatch`), `.github/workflows/android-build.yml` (using commit-SHA-pinned GitHub Actions):
+1. Checks out the repository using a SHA-256-compatible `git clone` / `checkout` flow and validates the Gradle wrapper.
+2. Runs `./gradlew testDebugUnitTest lintDebug lintRelease --no-daemon`.
 3. Builds `./gradlew assembleRelease --no-daemon` (signing if secrets are configured).
 4. Uploads two artifacts (30-day retention):
    * **`AeroSpeed-Android-APK`** — `app/build/outputs/apk/release/*.apk`

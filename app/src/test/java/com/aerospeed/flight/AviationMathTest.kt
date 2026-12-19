@@ -409,6 +409,10 @@ class AviationMathTest {
         assertEquals("12:30", AviationMath.formatClockForZone(summerEpoch, "America/New_York", -300))
         assertEquals("11:30", AviationMath.formatClockForZone(winterEpoch, "America/New_York", -300))
 
+        // Europe/London: BST (UTC+1) in July, GMT (UTC+0) in January
+        assertEquals("17:30", AviationMath.formatClockForZone(summerEpoch, "Europe/London", 0))
+        assertEquals("16:30", AviationMath.formatClockForZone(winterEpoch, "Europe/London", 0))
+
         // Fixed half-hour and quarter-hour offsets
         assertEquals("22:00", AviationMath.formatClockForZone(summerEpoch, "Asia/Kolkata", 330))
         assertEquals("22:15", AviationMath.formatClockForZone(summerEpoch, "Asia/Kathmandu", 345))

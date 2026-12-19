@@ -138,13 +138,18 @@ data class FlightRecord(
 data class MapPackStatus(
     val hasHdVectorPack: Boolean = false,
     val hdVectorSizeMb: Float = 0f,
-    val cachedTileCount: Int = 0,
-    val cachedTileSizeMb: Float = 0f,
+    val darkTileCount: Int = 0,
+    val darkTileSizeMb: Float = 0f,
+    val satTileCount: Int = 0,
+    val satTileSizeMb: Float = 0f,
     val isDownloading: Boolean = false,
     val downloadLabel: String = "",
     val downloadProgress: Float = 0f,
     val lastMessage: String = ""
-)
+) {
+    val cachedTileCount: Int get() = darkTileCount + satTileCount
+    val cachedTileSizeMb: Float get() = darkTileSizeMb + satTileSizeMb
+}
 
 data class TelemetryState(
     // GPS Fix

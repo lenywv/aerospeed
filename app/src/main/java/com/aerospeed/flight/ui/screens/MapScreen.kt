@@ -4,11 +4,23 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,7 +41,10 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -37,9 +52,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.*
 import com.aerospeed.flight.service.TelemetryStore
+import com.aerospeed.flight.ui.components.AirportPickerSheet
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.*
 
@@ -50,6 +69,8 @@ private class ProjectedPoly(
     val minMy: Float,
     val maxMy: Float
 )
+
+private fun wrapMercatorX(mx: Double): Double = ((mx % 1.0) + 1.0) % 1.0
 
 private fun precomputeMercatorPolys(rings: List<FloatArray>): List<ProjectedPoly> {
     if (rings.isEmpty()) return emptyList()
@@ -78,17 +99,20 @@ private fun precomputeMercatorPolys(rings: List<FloatArray>): List<ProjectedPoly
 
 /**
  * Full-screen true Web Mercator Offline Moving Map:
- * - Zero aspect-ratio distortion (unlike equirectangular)
- * - Uses tiny built-in 110m vector base out-of-the-box OR on-demand downloaded 50m HD pack
- *   (coastlines, country borders, lakes, 1,200+ world cities)
- * - Seamlessly overlays offline cached Dark / Satellite tiles underneath when downloaded,
- *   automatically falling back to crisp vector rendering wherever tiles are absent
- * - Renders live astronomical Day/Night Solar Terminator, Great Circle arc, and flight trail
+ * - Density-aware scaling with dynamic minZoom (no awkward blank bands on wide displays)
+ * - Unified multi-touch gesture loop (centroid-locked pinch zoom, fling inertia, double-tap zoom in,
+ *   2-finger tap zoom out) running in smooth local state
+ * - Built-in 110m vector base + optional downloaded 50m HD vector pack & per-layer Dark/Satellite tiles
+ *   with bilinear filtering and parent-tile fallback (zero flicker during zoom)
+ * - Screen-space label collision culling with subtle dark text halo on Satellite imagery
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MapScreen(telemetry: TelemetryState) {
     val colors = LocalCockpitColors.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
     val mapStatus by TelemetryStore.maps.status.collectAsState()
     val tileRevision by TelemetryStore.maps.tileRevision.collectAsState()
     val assetsRevision by TelemetryStore.assets.assetsRevision.collectAsState()
@@ -97,14 +121,229 @@ fun MapScreen(telemetry: TelemetryState) {
     var showDownloadSheet by remember { mutableStateOf(false) }
     var confirmClearHdPack by remember { mutableStateOf(false) }
     var confirmClearTiles by remember { mutableStateOf(false) }
+    var pendingClearTileLayer by remember { mutableStateOf<MapLayerMode?>(null) }
+    var routePickerStep by remember { mutableStateOf<String?>(null) }
+    var pendingDepAirport by remember { mutableStateOf<Airport?>(null) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     val layerMode = uiState.layerMode
     val showTerminator = uiState.showTerminator
-    val centerX = uiState.centerX
-    val centerY = uiState.centerY
-    val zoomLevel = uiState.zoomLevel
-    val followPlane = uiState.followPlane
+
+    val tileBasePx = 256.0 * density.density.coerceIn(1f, 2.0f)
+    val minZoom = if (canvasSize.width > 0) {
+        max(1.0, ln(canvasSize.width / tileBasePx) / ln(2.0))
+    } else {
+        1.2
+    }
+    val maxZoom = 12.0
+
+    // Local Double-precision camera state driven by Animatables for 60fps gestures & animations
+    var localCenterX by remember { mutableDoubleStateOf(uiState.centerX) }
+    var localCenterY by remember { mutableDoubleStateOf(uiState.centerY) }
+    var localZoom by remember { mutableDoubleStateOf(uiState.zoomLevel) }
+    var localFollowPlane by remember { mutableStateOf(uiState.followPlane) }
+
+    val zoomAnim = remember { Animatable(uiState.zoomLevel.toFloat()) }
+    val transitionAnim = remember { Animatable(0f) }
+    val flingXAnim = remember { Animatable(0f) }
+    val flingYAnim = remember { Animatable(0f) }
+    var activeAnimJob by remember { mutableStateOf<Job?>(null) }
+    var activeZoomTarget by remember { mutableStateOf<Double?>(null) }
+
+    val currentCanvasSize by rememberUpdatedState(canvasSize)
+    val currentTileBasePx by rememberUpdatedState(tileBasePx)
+    val currentMinZoom by rememberUpdatedState(minZoom)
+    val currentDensity by rememberUpdatedState(density)
+
+    fun syncCameraToStore() {
+        val cx = wrapMercatorX(localCenterX)
+        val cy = localCenterY.coerceIn(0.05, 0.95)
+        val z = localZoom.coerceIn(currentMinZoom, maxZoom)
+        val follow = localFollowPlane
+        TelemetryStore.updateMapUiState {
+            it.copy(
+                centerX = cx,
+                centerY = cy,
+                zoomLevel = z,
+                followPlane = follow
+            )
+        }
+    }
+
+    fun cancelActiveAnimations() {
+        activeAnimJob?.cancel()
+        activeAnimJob = null
+        activeZoomTarget = null
+    }
+
+    fun animateZoomAnchored(
+        delta: Double,
+        anchorX: Float,
+        anchorY: Float,
+        durationMs: Int,
+        easing: Easing,
+        keepAnchor: Boolean,
+        stackOnActiveTarget: Boolean = false
+    ) {
+        val baseZoom = if (stackOnActiveTarget) activeZoomTarget ?: localZoom else localZoom
+        val targetZoom = (baseZoom + delta).coerceIn(currentMinZoom, maxZoom)
+        val startZoom = localZoom
+        if (abs(targetZoom - startZoom) < 1e-4) return
+
+        val startCx = localCenterX
+        val startCy = localCenterY
+        val w = currentCanvasSize.width.toDouble()
+        val h = currentCanvasSize.height.toDouble()
+        val basePx = currentTileBasePx
+        val startWorldPx = basePx * 2.0.pow(startZoom)
+        val targetMx = startCx + (anchorX - w / 2.0) / startWorldPx
+        val targetMy = startCy + (anchorY - h / 2.0) / startWorldPx
+
+        cancelActiveAnimations()
+        activeZoomTarget = targetZoom
+        val job = scope.launch {
+            try {
+                zoomAnim.snapTo(startZoom.toFloat())
+                zoomAnim.animateTo(
+                    targetValue = targetZoom.toFloat(),
+                    animationSpec = tween(durationMillis = durationMs, easing = easing)
+                ) {
+                    val z = value.toDouble()
+                    localZoom = z
+                    if (keepAnchor && w > 0.0 && h > 0.0) {
+                        val curWorldPx = basePx * 2.0.pow(z)
+                        localCenterX = wrapMercatorX(targetMx - (anchorX - w / 2.0) / curWorldPx)
+                        localCenterY = (targetMy - (anchorY - h / 2.0) / curWorldPx).coerceIn(0.05, 0.95)
+                    }
+                }
+                syncCameraToStore()
+            } catch (_: CancellationException) {
+                // Superseded by new gesture or animation
+            } finally {
+                if (activeZoomTarget == targetZoom) activeZoomTarget = null
+            }
+        }
+        activeAnimJob = job
+        job.invokeOnCompletion { if (activeAnimJob === job) activeAnimJob = null }
+    }
+
+    fun animatePanAndZoom(targetCx: Double, targetCy: Double, targetZoom: Double, durationMs: Int = 360) {
+        val startCx = localCenterX
+        val startCy = localCenterY
+        val startZoom = localZoom
+        val clampedZoom = targetZoom.coerceIn(currentMinZoom, maxZoom)
+        val clampedCy = targetCy.coerceIn(0.05, 0.95)
+        var dx = wrapMercatorX(targetCx) - startCx
+        while (dx > 0.5) dx -= 1.0
+        while (dx < -0.5) dx += 1.0
+
+        cancelActiveAnimations()
+        val job = scope.launch {
+            try {
+                transitionAnim.snapTo(0f)
+                transitionAnim.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(durationMillis = durationMs, easing = FastOutSlowInEasing)
+                ) {
+                    val t = value.toDouble()
+                    localCenterX = wrapMercatorX(startCx + dx * t)
+                    localCenterY = (startCy + (clampedCy - startCy) * t).coerceIn(0.05, 0.95)
+                    localZoom = (startZoom + (clampedZoom - startZoom) * t).coerceIn(currentMinZoom, maxZoom)
+                }
+                syncCameraToStore()
+            } catch (_: CancellationException) {
+                // Superseded
+            }
+        }
+        activeAnimJob = job
+        job.invokeOnCompletion { if (activeAnimJob === job) activeAnimJob = null }
+    }
+
+    fun startFling(vx: Float, vy: Float) {
+        val maxVel = 4500f
+        val cvx = vx.coerceIn(-maxVel, maxVel)
+        val cvy = vy.coerceIn(-maxVel, maxVel)
+        val startCx = localCenterX
+        val startCy = localCenterY
+        val worldPx = currentTileBasePx * 2.0.pow(localZoom)
+        val decaySpec = exponentialDecay<Float>(frictionMultiplier = 1.15f)
+
+        cancelActiveAnimations()
+        val job = scope.launch {
+            try {
+                flingXAnim.snapTo(0f)
+                flingYAnim.snapTo(0f)
+                val jx = launch {
+                    flingXAnim.animateDecay(cvx, decaySpec) {
+                        localCenterX = wrapMercatorX(startCx - value.toDouble() / worldPx)
+                    }
+                }
+                val jy = launch {
+                    flingYAnim.animateDecay(cvy, decaySpec) {
+                        localCenterY = (startCy - value.toDouble() / worldPx).coerceIn(0.05, 0.95)
+                    }
+                }
+                jx.join()
+                jy.join()
+                syncCameraToStore()
+            } catch (_: CancellationException) {
+                // Superseded by touch down
+            }
+        }
+        activeAnimJob = job
+        job.invokeOnCompletion { if (activeAnimJob === job) activeAnimJob = null }
+    }
+
+    fun triggerViewportDownload(layer: MapLayerMode) {
+        val w = currentCanvasSize.width.toDouble().coerceAtLeast(360.0)
+        val h = currentCanvasSize.height.toDouble().coerceAtLeast(640.0)
+        val worldPx = currentTileBasePx * 2.0.pow(localZoom)
+        val centerLat = AviationMath.mercatorYToLat(localCenterY)
+        val centerLon = AviationMath.mercatorXToLon(wrapMercatorX(localCenterX))
+        val halfMy = (h / 2.0) / worldPx
+        val topLat = AviationMath.mercatorYToLat((localCenterY - halfMy).coerceIn(0.0, 1.0))
+        val botLat = AviationMath.mercatorYToLat((localCenterY + halfMy).coerceIn(0.0, 1.0))
+        val spanLatDeg = abs(topLat - botLat).coerceIn(0.5, 160.0)
+        val spanLonDeg = ((w / worldPx) * 360.0).coerceIn(0.5, 360.0)
+        TelemetryStore.updateMapUiState { it.copy(layerMode = layer) }
+        TelemetryStore.maps.startViewportDownload(
+            layer = layer,
+            centerLat = centerLat,
+            centerLon = centerLon,
+            zoomLevel = localZoom,
+            spanLatDeg = spanLatDeg,
+            spanLonDeg = spanLonDeg
+        )
+    }
+
+    // Clamp zoom cleanly if viewport widens (e.g., rotation / split-screen)
+    LaunchedEffect(minZoom) {
+        if (localZoom < minZoom) {
+            localZoom = minZoom
+            zoomAnim.snapTo(minZoom.toFloat())
+            syncCameraToStore()
+        }
+    }
+
+    // Persist camera state when leaving Map tab
+    DisposableEffect(Unit) {
+        onDispose {
+            val cx = wrapMercatorX(localCenterX)
+            val cy = localCenterY.coerceIn(0.05, 0.95)
+            val z = localZoom.coerceIn(currentMinZoom, maxZoom)
+            val follow = localFollowPlane
+            activeAnimJob?.cancel()
+            activeAnimJob = null
+            TelemetryStore.updateMapUiState {
+                it.copy(
+                    centerX = cx,
+                    centerY = cy,
+                    zoomLevel = z,
+                    followPlane = follow
+                )
+            }
+        }
+    }
 
     // Precompute normalized Mercator projections + bounding boxes once when vector assets load
     val projectedLand = remember(assetsRevision, mapStatus.hasHdVectorPack) {
@@ -116,11 +355,16 @@ fun MapScreen(telemetry: TelemetryState) {
     val projectedBorders = remember(assetsRevision, mapStatus.hasHdVectorPack) {
         precomputeMercatorPolys(TelemetryStore.assets.hdBorderLines)
     }
+    val sortedHdCities = remember(assetsRevision, mapStatus.hasHdVectorPack) {
+        TelemetryStore.assets.hdCities.sortedBy { it.rank }
+    }
 
-    // Hoisted reusable drawing objects (zero per-frame Path/Paint/Rect allocations)
+    // Hoisted reusable drawing objects (zero per-frame Path/Paint/Rect/TileDrawMatch allocations)
     val reusablePath = remember { Path() }
     val dstRect = remember { RectF() }
     val srcRect = remember { Rect() }
+    val tileMatch = remember { MapDownloadManager.TileDrawMatch() }
+    val tilePaint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG) }
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 8f)) }
     val labelPaint = remember {
         Paint().apply {
@@ -129,6 +373,17 @@ fun MapScreen(telemetry: TelemetryState) {
             isFakeBoldText = true
         }
     }
+    val labelHaloPaint = remember {
+        Paint().apply {
+            isAntiAlias = true
+            typeface = Typeface.MONOSPACE
+            isFakeBoldText = true
+            style = Paint.Style.STROKE
+            strokeJoin = Paint.Join.ROUND
+        }
+    }
+    val placedLabels = remember { ArrayList<RectF>(64) }
+    val labelRectPool = remember { Array(64) { RectF() } }
 
     // Refresh astronomical subsolar point once per minute rather than per-frame
     val subsolar by produceState(initialValue = AviationMath.subsolarPoint(System.currentTimeMillis())) {
@@ -144,25 +399,30 @@ fun MapScreen(telemetry: TelemetryState) {
         telemetry.hasFix,
         telemetry.isSimulating,
         telemetry.depAirport,
-        followPlane
+        localFollowPlane
     ) {
-        if (!followPlane) return@LaunchedEffect
-        if (telemetry.hasFix || telemetry.isSimulating) {
-            TelemetryStore.updateMapUiState {
-                it.copy(
-                    centerX = AviationMath.lonToMercatorX(telemetry.lon),
-                    centerY = AviationMath.latToMercatorY(telemetry.lat)
-                )
-            }
-        } else if (telemetry.depAirport != null) {
-            TelemetryStore.updateMapUiState {
-                it.copy(
-                    centerX = AviationMath.lonToMercatorX(telemetry.depAirport.lon),
-                    centerY = AviationMath.latToMercatorY(telemetry.depAirport.lat)
-                )
-            }
+        if (!localFollowPlane) return@LaunchedEffect
+        val target = when {
+            telemetry.hasFix || telemetry.isSimulating -> telemetry.lon to telemetry.lat
+            telemetry.depAirport != null -> telemetry.depAirport.lon to telemetry.depAirport.lat
+            else -> null
+        }
+        if (target != null && activeAnimJob == null) {
+            localCenterX = wrapMercatorX(AviationMath.lonToMercatorX(target.first))
+            localCenterY = AviationMath.latToMercatorY(target.second).coerceIn(0.05, 0.95)
+            syncCameraToStore()
         }
     }
+
+    val activeLayerTileCount = when (layerMode) {
+        MapLayerMode.VECTOR -> 0
+        MapLayerMode.DARK_TILES -> mapStatus.darkTileCount
+        MapLayerMode.SATELLITE -> mapStatus.satTileCount
+    }
+    val showEmptyLayerBanner = layerMode != MapLayerMode.VECTOR &&
+        activeLayerTileCount == 0 &&
+        !mapStatus.isDownloading
+    val hasRoute = telemetry.depAirport != null && telemetry.arrAirport != null
 
     Box(modifier = Modifier.fillMaxSize().background(colors.ocean)) {
         // Main Web Mercator Canvas
@@ -171,57 +431,215 @@ fun MapScreen(telemetry: TelemetryState) {
                 .fillMaxSize()
                 .onSizeChanged { canvasSize = it }
                 .pointerInput(Unit) {
-                    detectTransformGestures { centroid, pan, zoom, _ ->
-                        TelemetryStore.updateMapUiState { cur ->
-                            val oldZoom = cur.zoomLevel
-                            val oldWorldPx = 256.0 * 2.0.pow(oldZoom)
-                            val newZoom = if (zoom != 1f) {
-                                (oldZoom + ln(zoom.toDouble()) / ln(2.0)).coerceIn(1.2, 11.0)
-                            } else oldZoom
-                            val newWorldPx = 256.0 * 2.0.pow(newZoom)
+                    val doubleTapTimeoutMs = viewConfiguration.doubleTapTimeoutMillis
+                    val touchSlopPx = viewConfiguration.touchSlop
+                    val doubleTapSlopPx = with(currentDensity) { 40.dp.toPx() }
+                    var lastTapUpTimeMs = 0L
+                    var lastTapUpPos = Offset.Zero
 
-                            val w = canvasSize.width.toDouble()
-                            val h = canvasSize.height.toDouble()
-                            val (nextCx, nextCy) = if (w > 0.0 && h > 0.0 && zoom != 1f) {
-                                val targetMx = cur.centerX + (centroid.x - w / 2.0) / oldWorldPx
-                                val targetMy = cur.centerY + (centroid.y - h / 2.0) / oldWorldPx
-                                val nx = targetMx - (centroid.x + pan.x - w / 2.0) / newWorldPx
-                                val ny = targetMy - (centroid.y + pan.y - h / 2.0) / newWorldPx
-                                nx to ny
-                            } else {
-                                (cur.centerX - pan.x / newWorldPx) to (cur.centerY - pan.y / newWorldPx)
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        cancelActiveAnimations()
+
+                        val downTimeMs = firstDown.uptimeMillis
+                        val downPos = firstDown.position
+                        val isPotentialDoubleTap =
+                            lastTapUpTimeMs > 0L &&
+                                (downTimeMs - lastTapUpTimeMs) <= doubleTapTimeoutMs &&
+                                (downPos - lastTapUpPos).getDistance() <= doubleTapSlopPx
+
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(downTimeMs, downPos)
+
+                        var maxPointers = 1
+                        var hadMultiTouch = false
+                        var pastTouchSlop = false
+                        var pastMultiSlop = false
+                        var prevCentroidSize = 0f
+                        var multiZoomAccum = 1f
+                        var multiPanAccum = Offset.Zero
+                        var singlePanAccum = Offset.Zero
+                        var lastMultiMidpoint = Offset.Unspecified
+                        var lastUpTimeMs = downTimeMs
+
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.size > maxPointers) maxPointers = pressed.size
+                            val eventTime = event.changes.maxOfOrNull { it.uptimeMillis } ?: lastUpTimeMs
+                            lastUpTimeMs = eventTime
+
+                            if (pressed.size >= 2) {
+                                hadMultiTouch = true
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val centroid = event.calculateCentroid(useCurrent = true)
+                                if (centroid != Offset.Unspecified) {
+                                    lastMultiMidpoint = centroid
+                                }
+
+                                multiPanAccum += panChange
+                                if (!pastMultiSlop) {
+                                    val centroidSize = event.calculateCentroidSize(useCurrent = true)
+                                    if (prevCentroidSize == 0f) prevCentroidSize = centroidSize
+                                    if (zoomChange.isFinite() && zoomChange > 0f) {
+                                        multiZoomAccum *= zoomChange
+                                    }
+                                    val zoomMotion = abs(1f - multiZoomAccum) * centroidSize
+                                    val panMotion = multiPanAccum.getDistance()
+                                    if (zoomMotion > touchSlopPx || panMotion > touchSlopPx) {
+                                        pastMultiSlop = true
+                                        if (panMotion > touchSlopPx) {
+                                            pastTouchSlop = true
+                                        }
+                                    }
+                                }
+
+                                if (pastMultiSlop) {
+                                    // Only break follow-plane when actual pan exceeds drag slop; pure zoom stays locked
+                                    if (multiPanAccum.getDistance() > touchSlopPx * 1.5f) {
+                                        localFollowPlane = false
+                                    }
+                                    val w = currentCanvasSize.width.toDouble()
+                                    val h = currentCanvasSize.height.toDouble()
+                                    val basePx = currentTileBasePx
+                                    val oldZoom = localZoom
+                                    val oldWorldPx = basePx * 2.0.pow(oldZoom)
+                                    val newZoom = if (zoomChange != 1f && zoomChange.isFinite() && zoomChange > 0f) {
+                                        (oldZoom + ln(zoomChange.toDouble()) / ln(2.0))
+                                            .coerceIn(currentMinZoom, maxZoom)
+                                    } else oldZoom
+                                    val newWorldPx = basePx * 2.0.pow(newZoom)
+
+                                    val (nextCx, nextCy) = if (w > 0.0 && h > 0.0 && centroid != Offset.Unspecified) {
+                                        val prevCentroid = centroid - panChange
+                                        val targetMx = localCenterX + (prevCentroid.x - w / 2.0) / oldWorldPx
+                                        val targetMy = localCenterY + (prevCentroid.y - h / 2.0) / oldWorldPx
+                                        val nx = targetMx - (centroid.x - w / 2.0) / newWorldPx
+                                        val ny = targetMy - (centroid.y - h / 2.0) / newWorldPx
+                                        nx to ny
+                                    } else {
+                                        (localCenterX - panChange.x / newWorldPx) to
+                                            (localCenterY - panChange.y / newWorldPx)
+                                    }
+                                    localZoom = newZoom
+                                    localCenterX = wrapMercatorX(nextCx)
+                                    localCenterY = nextCy.coerceIn(0.05, 0.95)
+                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                }
+                            } else if (pressed.size == 1) {
+                                val c = pressed[0]
+                                val panChange = if (c.previousPressed) c.position - c.previousPosition else Offset.Zero
+                                if (!hadMultiTouch) {
+                                    velocityTracker.addPosition(c.uptimeMillis, c.position)
+                                    singlePanAccum += panChange
+                                    if (!pastTouchSlop && singlePanAccum.getDistance() > touchSlopPx) {
+                                        pastTouchSlop = true
+                                        localFollowPlane = false
+                                    }
+                                    if (pastTouchSlop) {
+                                        val worldPx = currentTileBasePx * 2.0.pow(localZoom)
+                                        localCenterX = wrapMercatorX(localCenterX - panChange.x.toDouble() / worldPx)
+                                        localCenterY = (localCenterY - panChange.y.toDouble() / worldPx)
+                                            .coerceIn(0.05, 0.95)
+                                        if (c.positionChanged()) c.consume()
+                                    }
+                                } else if (pastMultiSlop) {
+                                    // Smooth post-pinch single-finger pan (no fling on lift)
+                                    localFollowPlane = false
+                                    val worldPx = currentTileBasePx * 2.0.pow(localZoom)
+                                    localCenterX = wrapMercatorX(localCenterX - panChange.x.toDouble() / worldPx)
+                                    localCenterY = (localCenterY - panChange.y.toDouble() / worldPx)
+                                        .coerceIn(0.05, 0.95)
+                                    if (c.positionChanged()) c.consume()
+                                }
+                            } else if (hadMultiTouch && lastMultiMidpoint == Offset.Unspecified) {
+                                val prevMid = event.calculateCentroid(useCurrent = false)
+                                if (prevMid != Offset.Unspecified) lastMultiMidpoint = prevMid
                             }
-                            cur.copy(
-                                followPlane = false,
-                                zoomLevel = newZoom,
-                                centerX = ((nextCx % 1.0) + 1.0) % 1.0,
-                                centerY = nextCy.coerceIn(0.05, 0.95)
-                            )
+                        } while (event.changes.any { it.pressed })
+
+                        val gestureDurationMs = lastUpTimeMs - downTimeMs
+                        when {
+                            maxPointers == 2 && !pastMultiSlop && gestureDurationMs <= doubleTapTimeoutMs + 60L -> {
+                                val anchor = if (lastMultiMidpoint != Offset.Unspecified) {
+                                    lastMultiMidpoint
+                                } else {
+                                    Offset(currentCanvasSize.width / 2f, currentCanvasSize.height / 2f)
+                                }
+                                localFollowPlane = false
+                                animateZoomAnchored(
+                                    delta = -1.2,
+                                    anchorX = anchor.x,
+                                    anchorY = anchor.y,
+                                    durationMs = 240,
+                                    easing = FastOutSlowInEasing,
+                                    keepAnchor = true
+                                )
+                                lastTapUpTimeMs = 0L
+                            }
+                            maxPointers == 1 && !hadMultiTouch && !pastTouchSlop &&
+                                isPotentialDoubleTap && gestureDurationMs <= doubleTapTimeoutMs -> {
+                                localFollowPlane = false
+                                animateZoomAnchored(
+                                    delta = 1.2,
+                                    anchorX = downPos.x,
+                                    anchorY = downPos.y,
+                                    durationMs = 240,
+                                    easing = FastOutSlowInEasing,
+                                    keepAnchor = true
+                                )
+                                lastTapUpTimeMs = 0L
+                            }
+                            maxPointers == 1 && !hadMultiTouch && !pastTouchSlop && gestureDurationMs <= doubleTapTimeoutMs -> {
+                                lastTapUpTimeMs = lastUpTimeMs
+                                lastTapUpPos = downPos
+                                syncCameraToStore()
+                            }
+                            maxPointers == 1 && !hadMultiTouch && pastTouchSlop -> {
+                                lastTapUpTimeMs = 0L
+                                val vel = velocityTracker.calculateVelocity()
+                                if (hypot(vel.x, vel.y) > 150f) {
+                                    startFling(vel.x, vel.y)
+                                } else {
+                                    syncCameraToStore()
+                                }
+                            }
+                            else -> {
+                                lastTapUpTimeMs = 0L
+                                syncCameraToStore()
+                            }
                         }
                     }
                 }
         ) {
             val w = size.width
             val h = size.height
-            val worldPx = 256.0 * 2.0.pow(zoomLevel)
+            val cx = localCenterX
+            val cy = localCenterY
+            val zLevel = localZoom
+            val worldPx = tileBasePx * 2.0.pow(zLevel)
 
             fun mercToScreenX(mx: Double): Float {
-                var dx = mx - centerX
+                var dx = mx - cx
                 while (dx > 0.5) dx -= 1.0
                 while (dx < -0.5) dx += 1.0
                 return (w / 2.0 + dx * worldPx).toFloat()
             }
 
-            fun mercToScreenY(my: Double): Float = (h / 2.0 + (my - centerY) * worldPx).toFloat()
+            fun mercToScreenY(my: Double): Float = (h / 2.0 + (my - cy) * worldPx).toFloat()
 
             fun lonLatToScreen(lon: Double, lat: Double): Offset =
-                Offset(mercToScreenX(AviationMath.lonToMercatorX(lon)), mercToScreenY(AviationMath.latToMercatorY(lat)))
+                Offset(
+                    mercToScreenX(AviationMath.lonToMercatorX(lon)),
+                    mercToScreenY(AviationMath.latToMercatorY(lat))
+                )
 
             // 1. Ocean background
             drawRect(color = colors.ocean)
 
             // 2. Graticule lines
-            val gridStep = if (zoomLevel >= 5.0) 10 else if (zoomLevel >= 3.0) 20 else 30
+            val gridStep = if (zLevel >= 5.0) 10 else if (zLevel >= 3.0) 20 else 30
             for (lon in -180..180 step gridStep) {
                 val sx = mercToScreenX(AviationMath.lonToMercatorX(lon.toDouble()))
                 if (sx in 0f..w) {
@@ -241,16 +659,16 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
             }
 
-            // 3. Vector Base Layer (always drawn underneath so any missing tile falls back seamlessly!)
-            val visMinMx = centerX - (w / 2.0) / worldPx
-            val visMaxMx = centerX + (w / 2.0) / worldPx
-            val visMinMy = centerY - (h / 2.0) / worldPx
-            val visMaxMy = centerY + (h / 2.0) / worldPx
+            // 3. Vector Base Layer (always drawn underneath so any missing tile falls back seamlessly)
+            val visMinMx = cx - (w / 2.0) / worldPx
+            val visMaxMx = cx + (w / 2.0) / worldPx
+            val visMinMy = cy - (h / 2.0) / worldPx
+            val visMaxMy = cy + (h / 2.0) / worldPx
             val maxShift = ceil(w / (2.0 * worldPx)).toInt().coerceAtLeast(1)
 
             for (shift in -maxShift..maxShift) {
-                val leftEdge = (w / 2.0 + (shift - centerX) * worldPx).toFloat()
-                val rightEdge = (w / 2.0 + (shift + 1.0 - centerX) * worldPx).toFloat()
+                val leftEdge = (w / 2.0 + (shift - cx) * worldPx).toFloat()
+                val rightEdge = (w / 2.0 + (shift + 1.0 - cx) * worldPx).toFloat()
                 if (rightEdge < 0f || leftEdge > w) continue
 
                 for (poly in projectedLand) {
@@ -261,7 +679,7 @@ fun MapScreen(telemetry: TelemetryState) {
                     val ring = poly.coords
                     var idx = 0
                     while (idx < ring.size - 1) {
-                        val sx = (w / 2.0 + (ring[idx] + shift - centerX) * worldPx).toFloat()
+                        val sx = (w / 2.0 + (ring[idx] + shift - cx) * worldPx).toFloat()
                         val sy = mercToScreenY(ring[idx + 1].toDouble())
                         if (idx == 0) reusablePath.moveTo(sx, sy) else reusablePath.lineTo(sx, sy)
                         idx += 2
@@ -280,7 +698,7 @@ fun MapScreen(telemetry: TelemetryState) {
                     val ring = poly.coords
                     var idx = 0
                     while (idx < ring.size - 1) {
-                        val sx = (w / 2.0 + (ring[idx] + shift - centerX) * worldPx).toFloat()
+                        val sx = (w / 2.0 + (ring[idx] + shift - cx) * worldPx).toFloat()
                         val sy = mercToScreenY(ring[idx + 1].toDouble())
                         if (idx == 0) reusablePath.moveTo(sx, sy) else reusablePath.lineTo(sx, sy)
                         idx += 2
@@ -298,7 +716,7 @@ fun MapScreen(telemetry: TelemetryState) {
                     val line = poly.coords
                     var idx = 0
                     while (idx < line.size - 1) {
-                        val sx = (w / 2.0 + (line[idx] + shift - centerX) * worldPx).toFloat()
+                        val sx = (w / 2.0 + (line[idx] + shift - cx) * worldPx).toFloat()
                         val sy = mercToScreenY(line[idx + 1].toDouble())
                         if (idx == 0) reusablePath.moveTo(sx, sy) else reusablePath.lineTo(sx, sy)
                         idx += 2
@@ -307,32 +725,34 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
             }
 
-            // 4. Optional Offline Cached Raster Tile Overlay (zero network calls; overzooms Z7 cleanly at Z8-Z11!)
+            // 4. Offline Cached Raster Tile Overlay with bilinear filtering & parent-tile fallback
+            val nativeCanvas = drawContext.canvas.nativeCanvas
             if (layerMode != MapLayerMode.VECTOR) {
                 @Suppress("UNUSED_EXPRESSION")
                 tileRevision // Trigger redraw as background tile decodes complete
-                val z = zoomLevel.roundToInt().coerceIn(3, 7)
+                val z = zLevel.roundToInt().coerceIn(3, 7)
                 val n = 1 shl z
                 val tileSizePx = (worldPx / n).toFloat()
-                val minTx = floor(((centerX - (w / 2.0) / worldPx) * n)).toInt() - 1
-                val maxTx = ceil(((centerX + (w / 2.0) / worldPx) * n)).toInt() + 1
-                val minTy = floor(((centerY - (h / 2.0) / worldPx) * n)).toInt().coerceIn(0, n - 1)
-                val maxTy = ceil(((centerY + (h / 2.0) / worldPx) * n)).toInt().coerceIn(0, n - 1)
+                val minTx = floor(((cx - (w / 2.0) / worldPx) * n)).toInt() - 1
+                val maxTx = ceil(((cx + (w / 2.0) / worldPx) * n)).toInt() + 1
+                val minTy = floor(((cy - (h / 2.0) / worldPx) * n)).toInt().coerceIn(0, n - 1)
+                val maxTy = ceil(((cy + (h / 2.0) / worldPx) * n)).toInt().coerceIn(0, n - 1)
 
                 for (txRaw in minTx..maxTx) {
                     val tx = ((txRaw % n) + n) % n
-                    val screenLeft = (w / 2.0 + (txRaw.toDouble() / n - centerX) * worldPx).toFloat()
+                    val screenLeft = (w / 2.0 + (txRaw.toDouble() / n - cx) * worldPx).toFloat()
                     for (ty in minTy..maxTy) {
-                        val bmp = TelemetryStore.maps.getCachedTileBitmap(layerMode, z, tx, ty) ?: continue
-                        val screenTop = (h / 2.0 + (ty.toDouble() / n - centerY) * worldPx).toFloat()
-                        srcRect.set(0, 0, bmp.width, bmp.height)
+                        if (!TelemetryStore.maps.getBestCachedTile(layerMode, z, tx, ty, tileMatch)) continue
+                        val bmp = tileMatch.bitmap ?: continue
+                        val screenTop = (h / 2.0 + (ty.toDouble() / n - cy) * worldPx).toFloat()
+                        srcRect.set(tileMatch.srcLeft, tileMatch.srcTop, tileMatch.srcRight, tileMatch.srcBottom)
                         dstRect.set(screenLeft, screenTop, screenLeft + tileSizePx + 0.5f, screenTop + tileSizePx + 0.5f)
-                        drawContext.canvas.nativeCanvas.drawBitmap(bmp, srcRect, dstRect, null)
+                        nativeCanvas.drawBitmap(bmp, srcRect, dstRect, tilePaint)
                     }
                 }
             }
 
-            // 5. Real-Time Day/Night Solar Terminator Overlay (pure astronomical math!)
+            // 5. Real-Time Day/Night Solar Terminator Overlay (pure astronomical math)
             if (showTerminator) {
                 val (declDeg, subLonDeg) = subsolar
                 reusablePath.rewind()
@@ -342,7 +762,7 @@ fun MapScreen(telemetry: TelemetryState) {
                 var started = false
                 for (i in 0..steps) {
                     val sx = (i.toFloat() / steps) * w
-                    val mx = ((centerX + (sx - w / 2.0) / worldPx) % 1.0 + 1.0) % 1.0
+                    val mx = wrapMercatorX(cx + (sx - w / 2.0) / worldPx)
                     val lon = AviationMath.mercatorXToLon(mx)
                     val termLat = AviationMath.terminatorLatForLon(lon, declDeg, subLonDeg)
                     val sy = mercToScreenY(AviationMath.latToMercatorY(termLat)).coerceIn(0f, h)
@@ -359,7 +779,7 @@ fun MapScreen(telemetry: TelemetryState) {
                 drawPath(reusablePath, color = Color(0x5500030A))
             }
 
-            // 6. Planned Great Circle Route Arc (antimeridian & wrap-seam safe!)
+            // 6. Planned Great Circle Route Arc (antimeridian & wrap-seam safe)
             val wrapJumpThreshold = (worldPx * 0.45).toFloat()
             if (telemetry.routeArc.size >= 2) {
                 reusablePath.rewind()
@@ -384,42 +804,130 @@ fun MapScreen(telemetry: TelemetryState) {
                 )
             }
 
-            // 7. World Cities (from HD 50m pack when zoomed in) & Major Airports
-            if (zoomLevel >= 3.8 && TelemetryStore.assets.hdCities.isNotEmpty()) {
-                val maxRank = when {
-                    zoomLevel >= 7.0 -> 10
-                    zoomLevel >= 5.5 -> 6
-                    else -> 3
+            // 7. Priority-ordered Labels with zero-allocation screen-space collision culling
+            placedLabels.clear()
+            val labelPadPx = 3.dp.toPx()
+            val haloColorArgb = Color(0xD9000000).toArgb()
+            val drawHalo = layerMode == MapLayerMode.SATELLITE
+            val haloStrokePx = 2.6.dp.toPx()
+
+            fun tryDrawLabel(
+                text: String,
+                x: Float,
+                y: Float,
+                textSizePx: Float,
+                colorArgb: Int,
+                forceDraw: Boolean = false
+            ) {
+                labelPaint.textSize = textSizePx
+                val textW = labelPaint.measureText(text)
+                val left = x - labelPadPx
+                val top = y - textSizePx - labelPadPx
+                val right = x + textW + labelPadPx
+                val bottom = y + textSizePx * 0.28f + labelPadPx
+                if (right < 0f || left > w || bottom < 0f || top > h) return
+                if (!forceDraw) {
+                    for (i in 0 until placedLabels.size) {
+                        val r = placedLabels[i]
+                        if (left < r.right && right > r.left && top < r.bottom && bottom > r.top) {
+                            return
+                        }
+                    }
                 }
-                labelPaint.textSize = 9.dp.toPx()
-                labelPaint.color = colors.textMuted.toArgb()
-                for (city in TelemetryStore.assets.hdCities) {
-                    if (city.rank > maxRank) continue
-                    val pt = lonLatToScreen(city.lon, city.lat)
-                    if (pt.x < -30f || pt.x > w + 30f || pt.y < -20f || pt.y > h + 20f) continue
-                    drawCircle(colors.textMuted.copy(alpha = 0.65f), 2.dp.toPx(), pt)
-                    if (zoomLevel >= 4.6 || city.rank <= 2) {
-                        drawContext.canvas.nativeCanvas.drawText(city.name, pt.x + 5.dp.toPx(), pt.y + 3.dp.toPx(), labelPaint)
+                val idx = placedLabels.size
+                if (idx < labelRectPool.size) {
+                    val slot = labelRectPool[idx]
+                    slot.set(left, top, right, bottom)
+                    placedLabels.add(slot)
+                }
+                if (drawHalo) {
+                    labelHaloPaint.textSize = textSizePx
+                    labelHaloPaint.strokeWidth = haloStrokePx
+                    labelHaloPaint.color = haloColorArgb
+                    nativeCanvas.drawText(text, x, y, labelHaloPaint)
+                }
+                labelPaint.color = colorArgb
+                nativeCanvas.drawText(text, x, y, labelPaint)
+            }
+
+            val depCode = telemetry.depAirport?.code
+            val arrCode = telemetry.arrAirport?.code
+            val routeLabelSize = 11.dp.toPx()
+            val routeLabelColor = colors.amber.toArgb()
+            val routeDotRadius = 4.5.dp.toPx()
+            val routeLabelOffsetX = 6.dp.toPx()
+            val labelOffsetY = 3.dp.toPx()
+
+            // Pass 1: Route endpoints (highest priority)
+            telemetry.depAirport?.let { apt ->
+                val pt = lonLatToScreen(apt.lon, apt.lat)
+                if (pt.x in -40f..(w + 40f) && pt.y in -20f..(h + 20f)) {
+                    drawCircle(color = colors.amber, radius = routeDotRadius, center = pt)
+                    tryDrawLabel(
+                        text = "${apt.code} ${apt.name}",
+                        x = pt.x + routeLabelOffsetX,
+                        y = pt.y + labelOffsetY,
+                        textSizePx = routeLabelSize,
+                        colorArgb = routeLabelColor,
+                        forceDraw = true
+                    )
+                }
+            }
+            telemetry.arrAirport?.let { apt ->
+                if (apt.code != depCode) {
+                    val pt = lonLatToScreen(apt.lon, apt.lat)
+                    if (pt.x in -40f..(w + 40f) && pt.y in -20f..(h + 20f)) {
+                        drawCircle(color = colors.amber, radius = routeDotRadius, center = pt)
+                        tryDrawLabel(
+                            text = "${apt.code} ${apt.name}",
+                            x = pt.x + routeLabelOffsetX,
+                            y = pt.y + labelOffsetY,
+                            textSizePx = routeLabelSize,
+                            colorArgb = routeLabelColor,
+                            forceDraw = true
+                        )
                     }
                 }
             }
 
-            for (apt in TelemetryStore.assets.airports) {
-                val isRouteEnd = apt.code == telemetry.depAirport?.code || apt.code == telemetry.arrAirport?.code
-                if (!isRouteEnd && zoomLevel < 3.6) continue
-                val pt = lonLatToScreen(apt.lon, apt.lat)
-                if (pt.x < -40f || pt.x > w + 40f || pt.y < -20f || pt.y > h + 20f) continue
+            // Pass 2: Visible non-route airports
+            if (zLevel >= 3.6) {
+                val aptDotColor = colors.accent.copy(alpha = 0.72f)
+                val aptDotRadius = 2.3.dp.toPx()
+                val aptLabelSize = 9.dp.toPx()
+                val aptLabelColor = colors.accent.copy(alpha = 0.9f).toArgb()
+                for (apt in TelemetryStore.assets.airports) {
+                    if (apt.code == depCode || apt.code == arrCode) continue
+                    val pt = lonLatToScreen(apt.lon, apt.lat)
+                    if (pt.x < -40f || pt.x > w + 40f || pt.y < -20f || pt.y > h + 20f) continue
+                    drawCircle(color = aptDotColor, radius = aptDotRadius, center = pt)
+                    if (zLevel >= 4.4) {
+                        val txt = if (zLevel >= 6.2) "${apt.code} ${apt.name}" else apt.code
+                        tryDrawLabel(txt, pt.x + routeLabelOffsetX, pt.y + labelOffsetY, aptLabelSize, aptLabelColor)
+                    }
+                }
+            }
 
-                drawCircle(
-                    color = if (isRouteEnd) colors.amber else colors.accent.copy(alpha = 0.7f),
-                    radius = if (isRouteEnd) 4.5.dp.toPx() else 2.3.dp.toPx(),
-                    center = pt
-                )
-                if (isRouteEnd || zoomLevel >= 4.4) {
-                    labelPaint.textSize = if (isRouteEnd) 11.dp.toPx() else 9.dp.toPx()
-                    labelPaint.color = if (isRouteEnd) colors.amber.toArgb() else colors.accent.copy(alpha = 0.85f).toArgb()
-                    val txt = if (isRouteEnd || zoomLevel >= 6.2) "${apt.code} ${apt.name}" else apt.code
-                    drawContext.canvas.nativeCanvas.drawText(txt, pt.x + 6.dp.toPx(), pt.y + 3.dp.toPx(), labelPaint)
+            // Pass 3: Ranked HD cities (sorted once on load so major cities win collisions)
+            if (zLevel >= 3.8 && sortedHdCities.isNotEmpty()) {
+                val maxRank = when {
+                    zLevel >= 7.0 -> 10
+                    zLevel >= 5.5 -> 6
+                    else -> 3
+                }
+                val cityDotColor = if (drawHalo) Color(0xCCFFFFFF) else colors.textMuted.copy(alpha = 0.65f)
+                val cityDotRadius = 2.dp.toPx()
+                val cityLabelSize = 9.dp.toPx()
+                val cityLabelColor = if (drawHalo) Color(0xFFF1F5F9).toArgb() else colors.textMuted.toArgb()
+                val cityOffsetX = 5.dp.toPx()
+                for (city in sortedHdCities) {
+                    if (city.rank > maxRank) break
+                    val pt = lonLatToScreen(city.lon, city.lat)
+                    if (pt.x < -30f || pt.x > w + 30f || pt.y < -20f || pt.y > h + 20f) continue
+                    drawCircle(cityDotColor, cityDotRadius, pt)
+                    if (zLevel >= 4.6 || city.rank <= 2) {
+                        tryDrawLabel(city.name, pt.x + cityOffsetX, pt.y + labelOffsetY, cityLabelSize, cityLabelColor)
+                    }
                 }
             }
 
@@ -476,46 +984,77 @@ fun MapScreen(telemetry: TelemetryState) {
             }
         }
 
-        // Top Floating Map Controls Bar
+        // Top Floating Map Controls Bar (>= 44.dp touch targets, clean on 360dp widths)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .padding(10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Layer Selector
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(colors.surface.copy(alpha = 0.92f))
-                    .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-                    .padding(3.dp)
+            // Layer Selector with per-layer readiness badge
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
             ) {
-                MapLayerMode.entries.forEach { m ->
-                    val active = layerMode == m
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (active) colors.accent else Color.Transparent)
-                            .clickable { TelemetryStore.updateMapUiState { it.copy(layerMode = m) } }
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = m.label,
-                            style = monoStyle(10.sp, FontWeight.ExtraBold, if (active) Color.Black else colors.textMuted)
-                        )
+                Row(
+                    modifier = Modifier
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surface.copy(alpha = 0.92f))
+                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MapLayerMode.entries.forEach { m ->
+                        val active = layerMode == m
+                        val hasTiles = when (m) {
+                            MapLayerMode.VECTOR -> true
+                            MapLayerMode.DARK_TILES -> mapStatus.darkTileCount > 0
+                            MapLayerMode.SATELLITE -> mapStatus.satTileCount > 0
+                        }
+                        val textColor = when {
+                            active -> Color.Black
+                            !hasTiles -> colors.textMuted.copy(alpha = 0.6f)
+                            else -> colors.textMuted
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) colors.accent else Color.Transparent)
+                                .clickable { TelemetryStore.updateMapUiState { it.copy(layerMode = m) } }
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = m.label,
+                                style = monoStyle(9.sp, FontWeight.ExtraBold, textColor),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            if (!hasTiles) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = "Not cached offline",
+                                    tint = if (active) Color.Black.copy(alpha = 0.72f) else colors.amber.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(10.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Day/Night Terminator toggle
                 IconButton(
                     onClick = { TelemetryStore.updateMapUiState { it.copy(showTerminator = !it.showTerminator) } },
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(colors.surface.copy(alpha = 0.92f))
                         .border(1.dp, if (showTerminator) colors.accent else colors.border, RoundedCornerShape(8.dp))
@@ -531,7 +1070,7 @@ fun MapScreen(telemetry: TelemetryState) {
                 // Offline Map Packs button
                 Row(
                     modifier = Modifier
-                        .height(36.dp)
+                        .height(44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(colors.surface.copy(alpha = 0.92f))
                         .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
@@ -539,112 +1078,337 @@ fun MapScreen(telemetry: TelemetryState) {
                             TelemetryStore.maps.refreshStatusAsync()
                             showDownloadSheet = true
                         }
-                        .padding(horizontal = 10.dp),
+                        .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(5.dp))
+                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = colors.accent, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (mapStatus.hasHdVectorPack) "HD OK" else "GET MAPS",
-                        style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent)
+                        text = if (mapStatus.hasHdVectorPack) "HD OK" else "MAPS",
+                        style = monoStyle(9.sp, FontWeight.ExtraBold, colors.accent),
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
         }
 
-        // Right-Side Floating Zoom & Recenter Controls
+        // Right-Side Floating Zoom, Fit Route & Recenter Controls
+        val canZoomIn = localZoom < maxZoom - 0.01
+        val canZoomOut = localZoom > minZoom + 0.01
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
-                .padding(end = 10.dp),
+                .padding(end = 10.dp, bottom = 56.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            MapFab(icon = Icons.Default.Add, desc = "Zoom in") {
-                TelemetryStore.updateMapUiState {
-                    it.copy(zoomLevel = (it.zoomLevel + 0.85).coerceAtMost(11.0))
-                }
+            MapFab(icon = Icons.Default.Add, desc = "Zoom in", enabled = canZoomIn) {
+                animateZoomAnchored(
+                    delta = 1.0,
+                    anchorX = currentCanvasSize.width / 2f,
+                    anchorY = currentCanvasSize.height / 2f,
+                    durationMs = 220,
+                    easing = LinearOutSlowInEasing,
+                    keepAnchor = false,
+                    stackOnActiveTarget = true
+                )
             }
-            MapFab(icon = Icons.Default.Remove, desc = "Zoom out") {
-                TelemetryStore.updateMapUiState {
-                    it.copy(zoomLevel = (it.zoomLevel - 0.85).coerceAtLeast(1.2))
+            MapFab(icon = Icons.Default.Remove, desc = "Zoom out", enabled = canZoomOut) {
+                animateZoomAnchored(
+                    delta = -1.0,
+                    anchorX = currentCanvasSize.width / 2f,
+                    anchorY = currentCanvasSize.height / 2f,
+                    durationMs = 220,
+                    easing = LinearOutSlowInEasing,
+                    keepAnchor = false,
+                    stackOnActiveTarget = true
+                )
+            }
+            if (telemetry.routeArc.size >= 2) {
+                MapFab(icon = Icons.Default.ZoomOutMap, desc = "Fit route") {
+                    val route = telemetry.routeArc
+                    val w = currentCanvasSize.width.toDouble()
+                    val h = currentCanvasSize.height.toDouble()
+                    if (route.size >= 2 && w > 0.0 && h > 0.0) {
+                        val firstMx = AviationMath.lonToMercatorX(route.first().second)
+                        var prevUnwrapped = firstMx
+                        var minMx = firstMx
+                        var maxMx = firstMx
+                        var minMy = AviationMath.latToMercatorY(route.first().first)
+                        var maxMy = minMy
+                        for (i in 1 until route.size) {
+                            val rawMx = AviationMath.lonToMercatorX(route[i].second)
+                            var d = rawMx - prevUnwrapped
+                            while (d > 0.5) d -= 1.0
+                            while (d < -0.5) d += 1.0
+                            val unwrapped = prevUnwrapped + d
+                            prevUnwrapped = unwrapped
+                            if (unwrapped < minMx) minMx = unwrapped
+                            if (unwrapped > maxMx) maxMx = unwrapped
+                            val my = AviationMath.latToMercatorY(route[i].first)
+                            if (my < minMy) minMy = my
+                            if (my > maxMy) maxMy = my
+                        }
+                        val spanMx = (maxMx - minMx).coerceAtLeast(0.002)
+                        val spanMy = (maxMy - minMy).coerceAtLeast(0.002)
+                        val padX = with(currentDensity) { 48.dp.toPx() }.toDouble()
+                        val padTop = with(currentDensity) { 96.dp.toPx() }.toDouble()
+                        val padBottom = with(currentDensity) { 128.dp.toPx() }.toDouble()
+                        val availW = (w - 2.0 * padX).coerceAtLeast(100.0)
+                        val availH = (h - padTop - padBottom).coerceAtLeast(100.0)
+                        val fitWorldPx = min(availW / spanMx, availH / spanMy)
+                        val targetZoom = (ln(fitWorldPx / currentTileBasePx) / ln(2.0)).coerceIn(currentMinZoom, maxZoom)
+                        val targetWorldPx = currentTileBasePx * 2.0.pow(targetZoom)
+                        val midMx = wrapMercatorX((minMx + maxMx) / 2.0)
+                        val midMy = ((minMy + maxMy) / 2.0 + (padBottom - padTop) / (2.0 * targetWorldPx))
+                            .coerceIn(0.05, 0.95)
+                        localFollowPlane = false
+                        animatePanAndZoom(midMx, midMy, targetZoom, durationMs = 420)
+                    }
                 }
             }
             MapFab(
                 icon = Icons.Default.MyLocation,
                 desc = "Recenter",
-                highlighted = followPlane
+                highlighted = localFollowPlane
             ) {
-                TelemetryStore.updateMapUiState { cur ->
-                    if (telemetry.hasFix || telemetry.isSimulating) {
-                        cur.copy(
-                            followPlane = true,
-                            centerX = AviationMath.lonToMercatorX(telemetry.lon),
-                            centerY = AviationMath.latToMercatorY(telemetry.lat)
-                        )
-                    } else if (telemetry.depAirport != null) {
-                        cur.copy(
-                            followPlane = true,
-                            centerX = AviationMath.lonToMercatorX(telemetry.depAirport.lon),
-                            centerY = AviationMath.latToMercatorY(telemetry.depAirport.lat)
-                        )
-                    } else {
-                        cur.copy(followPlane = true)
-                    }
+                localFollowPlane = true
+                val target = when {
+                    telemetry.hasFix || telemetry.isSimulating -> telemetry.lon to telemetry.lat
+                    telemetry.depAirport != null -> telemetry.depAirport.lon to telemetry.depAirport.lat
+                    else -> null
+                }
+                if (target != null) {
+                    animatePanAndZoom(
+                        targetCx = AviationMath.lonToMercatorX(target.first),
+                        targetCy = AviationMath.latToMercatorY(target.second),
+                        targetZoom = localZoom,
+                        durationMs = 300
+                    )
+                } else {
+                    syncCameraToStore()
                 }
             }
         }
 
-        // Bottom Map Status HUD Strip + Layer Attribution
+        // Bottom Overlay Stack: Live Download Chip / Empty-Layer Callout / Status Strip
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .padding(10.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(colors.surface.copy(alpha = 0.90f))
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .padding(horizontal = 12.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp)
+                .padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            if (mapStatus.isDownloading && !showDownloadSheet) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface.copy(alpha = 0.95f))
+                        .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                        .clickable { showDownloadSheet = true }
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        progress = { mapStatus.downloadProgress },
+                        modifier = Modifier.size(18.dp),
+                        color = colors.green,
+                        trackColor = colors.bg,
+                        strokeWidth = 2.5.dp
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = mapStatus.downloadLabel.ifBlank { "Downloading map pack..." },
+                            style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${(mapStatus.downloadProgress * 100f).roundToInt()}% • Tap to view",
+                            style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted),
+                            maxLines = 1
+                        )
+                    }
+                    TextButton(
+                        onClick = { TelemetryStore.maps.cancelDownloads() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("CANCEL", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber))
+                    }
+                }
+            }
+
+            if (showEmptyLayerBanner) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface.copy(alpha = 0.94f))
+                        .border(1.dp, colors.amber.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "NO ${layerMode.label} TILES CACHED",
+                            style = monoStyle(11.sp, FontWeight.ExtraBold, colors.amber),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Showing offline vector base until downloaded.",
+                            fontSize = 11.sp,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (hasRoute) {
+                            Button(
+                                onClick = {
+                                    TelemetryStore.maps.startRouteCorridorDownload(
+                                        telemetry.depAirport!!,
+                                        telemetry.arrAirport!!,
+                                        layerMode
+                                    )
+                                },
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
+                            ) {
+                                Text("DOWNLOAD ROUTE", style = monoStyle(10.sp, FontWeight.ExtraBold), maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { triggerViewportDownload(layerMode) },
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Text("DOWNLOAD AREA", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent), maxLines = 1)
+                            }
+                        } else {
+                            Button(
+                                onClick = { triggerViewportDownload(layerMode) },
+                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
+                            ) {
+                                Text("DOWNLOAD THIS AREA", style = monoStyle(10.sp, FontWeight.ExtraBold), maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    pendingDepAirport = null
+                                    routePickerStep = "DEP"
+                                },
+                                modifier = Modifier.heightIn(min = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("SET ROUTE", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent), maxLines = 1)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Map Status HUD Strip + Live Telemetry + Attribution
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surface.copy(alpha = 0.90f))
+                    .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                val baseStr = if (mapStatus.hasHdVectorPack) "HD 50M VECTOR" else "LITE 110M VECTOR"
-                val hudLeft = if (layerMode == MapLayerMode.VECTOR) {
-                    "$baseStr • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
-                } else {
-                    "${layerMode.label} (${mapStatus.cachedTileCount} TILES) • Z${String.format(Locale.US, "%.1f", zoomLevel)}"
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val baseStr = if (mapStatus.hasHdVectorPack) "HD 50M VECTOR" else "LITE 110M VECTOR"
+                    val hudLeft = if (layerMode == MapLayerMode.VECTOR) {
+                        "$baseStr • Z${String.format(Locale.US, "%.1f", localZoom)}"
+                    } else {
+                        "${layerMode.label} ($activeLayerTileCount TILES) • Z${String.format(Locale.US, "%.1f", localZoom)}"
+                    }
+                    Text(
+                        text = hudLeft,
+                        style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (localFollowPlane) "LOCKED" else "FREE PAN",
+                        style = monoStyle(10.sp, FontWeight.ExtraBold, if (localFollowPlane) colors.green else colors.amber),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                if (telemetry.hasFix || telemetry.isSimulating) {
+                    val speedAltM = if (telemetry.hasAltitude) telemetry.activeAltM else 0.0
+                    val speedVal = AviationMath.formatSpeed(telemetry.groundSpeedMs, telemetry.speedUnit, speedAltM)
+                    val speedText = if (telemetry.speedUnit == SpeedUnit.MACH) {
+                        "M$speedVal"
+                    } else {
+                        "$speedVal ${telemetry.speedUnit.label}"
+                    }
+                    val (altVal, altUnit) = AviationMath.formatAltitude(
+                        telemetry.activeAltM,
+                        telemetry.altUnit,
+                        telemetry.hasAltitude
+                    )
+                    val altText = if (altUnit.isEmpty()) altVal else "$altVal $altUnit"
+                    val etaText = remember(
+                        telemetry.arrAirport,
+                        telemetry.lat,
+                        telemetry.lon,
+                        telemetry.smoothedEtaSpeedMs,
+                        telemetry.groundSpeedMs
+                    ) {
+                        val arr = telemetry.arrAirport
+                        val spd = max(
+                            telemetry.smoothedEtaSpeedMs,
+                            if (telemetry.groundSpeedMs * AviationMath.KTS_PER_MS > 60.0) telemetry.groundSpeedMs else 0.0
+                        )
+                        if (arr != null && spd > 25.0) {
+                            val remM = AviationMath.haversineMeters(telemetry.lat, telemetry.lon, arr.lat, arr.lon)
+                            "ETA ${AviationMath.formatRemainingHm((remM / spd).toLong())}"
+                        } else null
+                    }
+                    val teleLine = if (etaText != null) "$speedText • $altText • $etaText" else "$speedText • $altText"
+                    Text(
+                        text = teleLine,
+                        style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                val attribution = when {
+                    layerMode == MapLayerMode.DARK_TILES && mapStatus.darkTileCount > 0 ->
+                        "© CARTO • © OpenStreetMap contributors"
+                    layerMode == MapLayerMode.SATELLITE && mapStatus.satTileCount > 0 ->
+                        "Imagery © Esri, Maxar, Earthstar Geographics"
+                    else -> "Vector base • Natural Earth"
                 }
                 Text(
-                    text = hudLeft,
-                    style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                    text = attribution,
+                    style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted.copy(alpha = 0.8f)),
                     maxLines = 1,
                     softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (followPlane) "LOCKED" else "FREE PAN",
-                    style = monoStyle(10.sp, FontWeight.ExtraBold, if (followPlane) colors.green else colors.amber),
-                    maxLines = 1,
-                    softWrap = false
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            val attribution = when (layerMode) {
-                MapLayerMode.VECTOR -> "Map data: Natural Earth"
-                MapLayerMode.DARK_TILES -> "© CARTO • © OpenStreetMap contributors"
-                MapLayerMode.SATELLITE -> "Imagery © Esri, Maxar, Earthstar Geographics"
-            }
-            Text(
-                text = attribution,
-                style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted.copy(alpha = 0.8f)),
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 
@@ -720,9 +1484,105 @@ fun MapScreen(telemetry: TelemetryState) {
                     }
                 }
 
-                // Pack 2: Route Corridor Tile Pack
+                // Cached Tile Storage Breakdown (per-layer)
                 CockpitCard {
-                    val hasRoute = telemetry.depAirport != null && telemetry.arrAirport != null
+                    Text("Cached Raster Tiles", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Dark: ${mapStatus.darkTileCount} tiles (${String.format(Locale.US, "%.1f", mapStatus.darkTileSizeMb)} MB)",
+                            style = monoStyle(11.sp, FontWeight.Bold, if (mapStatus.darkTileCount > 0) colors.accent else colors.textMuted),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (mapStatus.darkTileCount > 0) {
+                            TextButton(
+                                onClick = {
+                                    pendingClearTileLayer = MapLayerMode.DARK_TILES
+                                    confirmClearTiles = true
+                                },
+                                enabled = !mapStatus.isDownloading,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("CLEAR", style = monoStyle(10.sp, FontWeight.Bold, colors.red))
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Satellite: ${mapStatus.satTileCount} tiles (${String.format(Locale.US, "%.1f", mapStatus.satTileSizeMb)} MB)",
+                            style = monoStyle(11.sp, FontWeight.Bold, if (mapStatus.satTileCount > 0) colors.accent else colors.textMuted),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (mapStatus.satTileCount > 0) {
+                            TextButton(
+                                onClick = {
+                                    pendingClearTileLayer = MapLayerMode.SATELLITE
+                                    confirmClearTiles = true
+                                },
+                                enabled = !mapStatus.isDownloading,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text("CLEAR", style = monoStyle(10.sp, FontWeight.Bold, colors.red))
+                            }
+                        }
+                    }
+                    if (mapStatus.darkTileCount > 0 && mapStatus.satTileCount > 0) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = {
+                                pendingClearTileLayer = null
+                                confirmClearTiles = true
+                            },
+                            enabled = !mapStatus.isDownloading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                "CLEAR ALL (${mapStatus.cachedTileCount} TILES • ${String.format(Locale.US, "%.1f", mapStatus.cachedTileSizeMb)} MB)",
+                                style = monoStyle(10.sp, FontWeight.Bold, colors.red)
+                            )
+                        }
+                    }
+                }
+
+                // Pack 2: Download Current Viewport Area (no route required!)
+                CockpitCard {
+                    Text("DOWNLOAD THIS AREA (Z3–Z7, ≤250 TILES)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text(
+                        "Cache Dark or Satellite imagery for the region currently visible on your map screen.",
+                        fontSize = 11.sp,
+                        color = colors.textMuted
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { triggerViewportDownload(MapLayerMode.DARK_TILES) },
+                            enabled = !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
+                        ) {
+                            Text("DARK AREA", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                        }
+                        Button(
+                            onClick = { triggerViewportDownload(MapLayerMode.SATELLITE) },
+                            enabled = !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
+                        ) {
+                            Text("SAT AREA", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                        }
+                    }
+                }
+
+                // Pack 3: Route Corridor Tile Pack
+                CockpitCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -731,16 +1591,28 @@ fun MapScreen(telemetry: TelemetryState) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Route Corridor Tile Pack (Z3–Z7)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text(
-                                if (hasRoute) "Download Dark or Satellite tiles along ${telemetry.depAirport!!.code} → ${telemetry.arrAirport!!.code}"
-                                else "Set a From & To route in Cockpit first",
+                                if (hasRoute) {
+                                    "Download Dark or Satellite tiles along ${telemetry.depAirport!!.code} → ${telemetry.arrAirport!!.code} (≤650 tiles)"
+                                } else {
+                                    "Set a From & To route to cache a flight corridor"
+                                },
                                 fontSize = 11.sp,
                                 color = colors.textMuted
                             )
                         }
-                        Text(
-                            "${mapStatus.cachedTileCount} tiles",
-                            style = monoStyle(11.sp, FontWeight.Bold, colors.accent)
-                        )
+                        TextButton(
+                            onClick = {
+                                showDownloadSheet = false
+                                pendingDepAirport = null
+                                routePickerStep = "DEP"
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                if (hasRoute) "CHANGE ROUTE" else "SET ROUTE",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent)
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -774,15 +1646,6 @@ fun MapScreen(telemetry: TelemetryState) {
                         ) {
                             Text("SAT CORRIDOR", style = monoStyle(10.sp, FontWeight.ExtraBold))
                         }
-                        if (mapStatus.cachedTileCount > 0) {
-                            OutlinedButton(
-                                onClick = { confirmClearTiles = true },
-                                enabled = !mapStatus.isDownloading,
-                                contentPadding = PaddingValues(horizontal = 10.dp)
-                            ) {
-                                Text("CLEAR", style = monoStyle(10.sp, FontWeight.Bold, colors.red))
-                            }
-                        }
                     }
                 }
 
@@ -793,7 +1656,13 @@ fun MapScreen(telemetry: TelemetryState) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(mapStatus.downloadLabel, style = monoStyle(11.sp, FontWeight.Bold, colors.accent))
+                            Text(
+                                mapStatus.downloadLabel,
+                                style = monoStyle(11.sp, FontWeight.Bold, colors.accent),
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                             TextButton(onClick = { TelemetryStore.maps.cancelDownloads() }) {
                                 Text("CANCEL", style = monoStyle(11.sp, FontWeight.Bold, colors.amber))
                             }
@@ -824,6 +1693,48 @@ fun MapScreen(telemetry: TelemetryState) {
         }
     }
 
+    if (routePickerStep == "DEP") {
+        AirportPickerSheet(
+            title = "SELECT DEPARTURE AIRPORT",
+            onSelect = { apt ->
+                pendingDepAirport = apt
+                TelemetryStore.setRoute(apt, telemetry.arrAirport)
+                routePickerStep = "ARR"
+            },
+            onDismiss = {
+                pendingDepAirport = null
+                routePickerStep = null
+            },
+            onClear = if (telemetry.depAirport != null) {
+                {
+                    pendingDepAirport = null
+                    TelemetryStore.setRoute(null, telemetry.arrAirport)
+                    routePickerStep = null
+                }
+            } else null
+        )
+    } else if (routePickerStep == "ARR") {
+        AirportPickerSheet(
+            title = "SELECT ARRIVAL AIRPORT",
+            onSelect = { apt ->
+                TelemetryStore.setRoute(pendingDepAirport ?: telemetry.depAirport, apt)
+                pendingDepAirport = null
+                routePickerStep = null
+            },
+            onDismiss = {
+                pendingDepAirport = null
+                routePickerStep = null
+            },
+            onClear = if (telemetry.arrAirport != null) {
+                {
+                    TelemetryStore.setRoute(pendingDepAirport ?: telemetry.depAirport, null)
+                    pendingDepAirport = null
+                    routePickerStep = null
+                }
+            } else null
+        )
+    }
+
     if (confirmClearHdPack) {
         AlertDialog(
             onDismissRequest = { confirmClearHdPack = false },
@@ -848,24 +1759,35 @@ fun MapScreen(telemetry: TelemetryState) {
     }
 
     if (confirmClearTiles) {
+        val layerToClear = pendingClearTileLayer
+        val (dialogTitle, dialogText) = when (layerToClear) {
+            MapLayerMode.DARK_TILES -> "Clear Dark Map Tiles?" to
+                "Permanently delete all ${mapStatus.darkTileCount} cached offline Dark Map tiles (${String.format(Locale.US, "%.1f", mapStatus.darkTileSizeMb)} MB)?"
+            MapLayerMode.SATELLITE -> "Clear Satellite Tiles?" to
+                "Permanently delete all ${mapStatus.satTileCount} cached offline Satellite tiles (${String.format(Locale.US, "%.1f", mapStatus.satTileSizeMb)} MB)?"
+            null, MapLayerMode.VECTOR -> "Clear All Cached Map Tiles?" to
+                "Permanently delete all ${mapStatus.cachedTileCount} cached offline Dark and Satellite map tiles (${String.format(Locale.US, "%.1f", mapStatus.cachedTileSizeMb)} MB)?"
+        }
         AlertDialog(
-            onDismissRequest = { confirmClearTiles = false },
-            containerColor = colors.surface,
-            title = { Text("Clear Cached Map Tiles?", color = colors.textPrimary) },
-            text = {
-                Text(
-                    "Permanently delete all ${mapStatus.cachedTileCount} cached offline Dark and Satellite map tiles?",
-                    color = colors.textMuted
-                )
+            onDismissRequest = {
+                confirmClearTiles = false
+                pendingClearTileLayer = null
             },
+            containerColor = colors.surface,
+            title = { Text(dialogTitle, color = colors.textPrimary) },
+            text = { Text(dialogText, color = colors.textMuted) },
             confirmButton = {
                 TextButton(onClick = {
                     confirmClearTiles = false
-                    TelemetryStore.maps.clearTileCacheAsync()
+                    pendingClearTileLayer = null
+                    TelemetryStore.maps.clearTileCacheAsync(layerToClear)
                 }) { Text("CLEAR", color = colors.red) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmClearTiles = false }) { Text("CANCEL", color = colors.textMuted) }
+                TextButton(onClick = {
+                    confirmClearTiles = false
+                    pendingClearTileLayer = null
+                }) { Text("CANCEL", color = colors.textMuted) }
             }
         )
     }
@@ -876,17 +1798,29 @@ private fun MapFab(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     desc: String,
     highlighted: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val colors = LocalCockpitColors.current
+    val borderColor = when {
+        !enabled -> colors.border.copy(alpha = 0.4f)
+        highlighted -> colors.accent
+        else -> colors.border
+    }
+    val tintColor = when {
+        !enabled -> colors.textMuted.copy(alpha = 0.35f)
+        highlighted -> colors.accent
+        else -> colors.textPrimary
+    }
     IconButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier
             .size(44.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(colors.surface.copy(alpha = 0.92f))
-            .border(1.dp, if (highlighted) colors.accent else colors.border, RoundedCornerShape(10.dp))
+            .background(colors.surface.copy(alpha = if (enabled) 0.92f else 0.65f))
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
     ) {
-        Icon(icon, contentDescription = desc, tint = if (highlighted) colors.accent else colors.textPrimary)
+        Icon(icon, contentDescription = desc, tint = tintColor)
     }
 }

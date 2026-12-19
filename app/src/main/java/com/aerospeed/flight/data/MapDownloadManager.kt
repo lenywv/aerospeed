@@ -104,22 +104,32 @@ class MapDownloadManager(
         val retryAfterSec: Long?
     )
 
-    fun refreshStatus() {
-        val hdBytes = assets.hdPackSizeBytes()
-        var tileCount = 0
-        var tileBytes = 0L
-        tilesDir.walkTopDown().forEach { f ->
-            if (f.isFile) {
-                tileCount++
-                tileBytes += f.length()
+    private fun scanTileLayer(layerKey: String): Pair<Int, Long> {
+        val dir = File(tilesDir, layerKey)
+        if (!dir.exists()) return 0 to 0L
+        var count = 0
+        var bytes = 0L
+        dir.walkTopDown().forEach { f ->
+            if (f.isFile && !f.name.endsWith(".tmp")) {
+                count++
+                bytes += f.length()
             }
         }
+        return count to bytes
+    }
+
+    fun refreshStatus() {
+        val hdBytes = assets.hdPackSizeBytes()
+        val (darkCount, darkBytes) = scanTileLayer("dark")
+        val (satCount, satBytes) = scanTileLayer("sat")
         _status.update {
             it.copy(
                 hasHdVectorPack = assets.hasHdPack,
                 hdVectorSizeMb = hdBytes / (1024f * 1024f),
-                cachedTileCount = tileCount,
-                cachedTileSizeMb = tileBytes / (1024f * 1024f)
+                darkTileCount = darkCount,
+                darkTileSizeMb = darkBytes / (1024f * 1024f),
+                satTileCount = satCount,
+                satTileSizeMb = satBytes / (1024f * 1024f)
             )
         }
     }
@@ -148,12 +158,28 @@ class MapDownloadManager(
         job.invokeOnCompletion { activeDownloadJob.compareAndSet(job, null) }
     }
 
+    fun startViewportDownload(
+        layer: MapLayerMode,
+        centerLat: Double,
+        centerLon: Double,
+        zoomLevel: Double,
+        spanLatDeg: Double,
+        spanLonDeg: Double
+    ) {
+        if (_status.value.isDownloading) return
+        val job = downloadScope.launch {
+            downloadViewportTiles(layer, centerLat, centerLon, zoomLevel, spanLatDeg, spanLonDeg)
+        }
+        activeDownloadJob.set(job)
+        job.invokeOnCompletion { activeDownloadJob.compareAndSet(job, null) }
+    }
+
     fun clearHdVectorPackAsync() {
         downloadScope.launch { clearHdVectorPack() }
     }
 
-    fun clearTileCacheAsync() {
-        downloadScope.launch { clearTileCache() }
+    fun clearTileCacheAsync(layer: MapLayerMode? = null) {
+        downloadScope.launch { clearTileCache(layer) }
     }
 
     fun cancelDownloads() {
@@ -320,7 +346,57 @@ class MapDownloadManager(
             // Cap at 650 tiles per click to be fast and polite to free tile servers
             val capped = tileCoords.size > 650
             val limited = tileCoords.take(650)
-            downloadTiles(tileLayerKey, limited, "${dep.code}→${arr.code}", capped)
+            downloadTiles(tileLayerKey, limited, "${dep.code}→${arr.code}", capped, maxCap = 650)
+        }
+    }
+
+    /**
+     * Downloads offline tiles across Z3..Z7 (lowest zoom first so overview tiles are always included)
+     * covering the requested viewport bounding box, hard-capped at 250 tiles.
+     */
+    suspend fun downloadViewportTiles(
+        layer: MapLayerMode,
+        centerLat: Double,
+        centerLon: Double,
+        @Suppress("UNUSED_PARAMETER") zoomLevel: Double,
+        spanLatDeg: Double,
+        spanLonDeg: Double
+    ) = withContext(Dispatchers.IO) {
+        downloadMutex.withLock {
+            val tileLayerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
+            val safeCenterLat = if (centerLat.isFinite()) centerLat.coerceIn(-85.0, 85.0) else 0.0
+            val safeCenterLon = if (centerLon.isFinite()) centerLon else 0.0
+            val safeSpanLat = if (spanLatDeg.isFinite()) spanLatDeg.coerceIn(0.1, 160.0) else 10.0
+            val safeSpanLon = if (spanLonDeg.isFinite()) spanLonDeg.coerceIn(0.1, 360.0) else 10.0
+
+            val minLat = (safeCenterLat - safeSpanLat / 2.0).coerceIn(-85.0511, 85.0511)
+            val maxLat = (safeCenterLat + safeSpanLat / 2.0).coerceIn(-85.0511, 85.0511)
+            val westLon = safeCenterLon - safeSpanLon / 2.0
+            val eastLon = safeCenterLon + safeSpanLon / 2.0
+
+            val maxCap = 250
+            val tileCoords = LinkedHashSet<Triple<Int, Int, Int>>(maxCap)
+            var capped = false
+            loop@ for (z in 3..7) {
+                val n = 1 shl z
+                val rawMinTx = floor(((westLon + 180.0) / 360.0) * n).toInt()
+                val rawMaxTx = floor(((eastLon + 180.0) / 360.0) * n).toInt()
+                val xSpan = (rawMaxTx - rawMinTx).coerceIn(0, n - 1)
+                val minTy = latToTileY(maxLat, z)
+                val maxTy = latToTileY(minLat, z)
+                for (dx in 0..xSpan) {
+                    val tx = ((rawMinTx + dx) % n + n) % n
+                    for (ty in minTy..maxTy) {
+                        if (tileCoords.size >= maxCap) {
+                            capped = true
+                            break@loop
+                        }
+                        tileCoords.add(Triple(z, tx, ty))
+                    }
+                }
+            }
+
+            downloadTiles(tileLayerKey, tileCoords.toList(), "Current Area", capped, maxCap = maxCap)
         }
     }
 
@@ -328,7 +404,8 @@ class MapDownloadManager(
         layerKey: String,
         tiles: List<Triple<Int, Int, Int>>,
         label: String,
-        capped: Boolean = false
+        capped: Boolean = false,
+        maxCap: Int = 650
     ) {
         cancelFlag.set(false)
         _status.update {
@@ -340,6 +417,8 @@ class MapDownloadManager(
             )
         }
 
+        var newlyWritten = 0
+        var sinceLastRevision = 0
         try {
             var done = 0
             var ok = 0
@@ -349,7 +428,7 @@ class MapDownloadManager(
 
             for ((z, x, y) in tiles) {
                 if (cancelFlag.get() || !currentCoroutineContext().isActive) {
-                    finishCancelled()
+                    finishCancelled(notifyTilesChanged = newlyWritten > 0)
                     return
                 }
                 val file = tileFile(layerKey, z, x, y)
@@ -368,7 +447,7 @@ class MapDownloadManager(
                         var tileRateLimited = false
                         while (attempt <= 2) {
                             if (cancelFlag.get() || !currentCoroutineContext().isActive) {
-                                finishCancelled()
+                                finishCancelled(notifyTilesChanged = newlyWritten > 0)
                                 return
                             }
                             val res = fetchBytes(urlStr, MAX_TILE_BYTES, requireImage = true)
@@ -391,6 +470,12 @@ class MapDownloadManager(
                                 writeBytesAtomically(file, bytes)
                                 missingTiles.remove("$layerKey/$z/$x/$y")
                                 ok++
+                                newlyWritten++
+                                sinceLastRevision++
+                                if (sinceLastRevision >= 10) {
+                                    sinceLastRevision = 0
+                                    _tileRevision.update { it + 1 }
+                                }
                             }
                             break
                         }
@@ -420,6 +505,9 @@ class MapDownloadManager(
             }
 
             pruneTileCacheIfNeeded()
+            if (newlyWritten > 0) {
+                _tileRevision.update { it + 1 }
+            }
 
             if (rateLimitAborted) {
                 DiagnosticsLogger.log("MAPS", "Aborted $label tile download after 3 consecutive rate-limit/503 responses ($ok/$total cached)")
@@ -432,7 +520,7 @@ class MapDownloadManager(
                     )
                 }
             } else {
-                val capSuffix = if (capped) " (capped at 650)" else ""
+                val capSuffix = if (capped) " (capped at $maxCap)" else ""
                 _status.update {
                     it.copy(
                         isDownloading = false,
@@ -444,9 +532,12 @@ class MapDownloadManager(
             }
             refreshStatus()
         } catch (e: CancellationException) {
-            finishCancelled()
+            finishCancelled(notifyTilesChanged = newlyWritten > 0)
             throw e
         } catch (e: Exception) {
+            if (newlyWritten > 0) {
+                _tileRevision.update { it + 1 }
+            }
             _status.update {
                 it.copy(
                     isDownloading = false,
@@ -463,17 +554,89 @@ class MapDownloadManager(
         }
     }
 
-    suspend fun clearTileCache() = withContext(Dispatchers.IO) {
+    suspend fun clearTileCache(layer: MapLayerMode? = null) = withContext(Dispatchers.IO) {
+        if (layer == MapLayerMode.VECTOR) return@withContext
         downloadMutex.withLock {
             cacheGeneration.incrementAndGet()
-            tilesDir.deleteRecursively()
-            tilesDir.mkdirs()
-            tileMemCache.evictAll()
-            missingTiles.evictAll()
+            val message = when (layer) {
+                MapLayerMode.DARK_TILES -> {
+                    val dir = File(tilesDir, "dark")
+                    if (dir.exists()) dir.deleteRecursively()
+                    evictLayerFromMemory("dark/")
+                    "Cleared cached Dark Map tiles."
+                }
+                MapLayerMode.SATELLITE -> {
+                    val dir = File(tilesDir, "sat")
+                    if (dir.exists()) dir.deleteRecursively()
+                    evictLayerFromMemory("sat/")
+                    "Cleared cached Satellite tiles."
+                }
+                null, MapLayerMode.VECTOR -> {
+                    tilesDir.deleteRecursively()
+                    tilesDir.mkdirs()
+                    tileMemCache.evictAll()
+                    missingTiles.evictAll()
+                    "Cleared cached map tiles."
+                }
+            }
             _tileRevision.update { it + 1 }
-            _status.update { it.copy(lastMessage = "Cleared cached map tiles.") }
+            _status.update { it.copy(lastMessage = message) }
             refreshStatus()
         }
+    }
+
+    private fun evictLayerFromMemory(prefix: String) {
+        tileMemCache.snapshot().keys.forEach { key ->
+            if (key.startsWith(prefix)) tileMemCache.remove(key)
+        }
+        missingTiles.snapshot().keys.forEach { key ->
+            if (key.startsWith(prefix)) missingTiles.remove(key)
+        }
+    }
+
+    class TileDrawMatch {
+        var bitmap: Bitmap? = null
+        var srcLeft = 0
+        var srcTop = 0
+        var srcRight = 0
+        var srcBottom = 0
+    }
+
+    /**
+     * Zero-allocation best-tile lookup with parent fallback (up to 2 ancestor zoom levels >= Z3).
+     * Exact misses still kick off async decode so sharp tiles pop in smoothly via [tileRevision].
+     */
+    fun getBestCachedTile(layer: MapLayerMode, z: Int, x: Int, y: Int, out: TileDrawMatch): Boolean {
+        val exact = getCachedTileBitmap(layer, z, x, y)
+        if (exact != null && !exact.isRecycled) {
+            out.bitmap = exact
+            out.srcLeft = 0
+            out.srcTop = 0
+            out.srcRight = exact.width
+            out.srcBottom = exact.height
+            return true
+        }
+        for (dz in 1..2) {
+            val pz = z - dz
+            if (pz < 3) break
+            val px = x shr dz
+            val py = y shr dz
+            val parent = getCachedTileBitmap(layer, pz, px, py) ?: continue
+            if (parent.isRecycled) continue
+            val scale = 1 shl dz
+            val subX = x and (scale - 1)
+            val subY = y and (scale - 1)
+            val w = parent.width
+            val h = parent.height
+            out.bitmap = parent
+            out.srcLeft = (subX * w) / scale
+            out.srcTop = (subY * h) / scale
+            out.srcRight = ((subX + 1) * w) / scale
+            out.srcBottom = ((subY + 1) * h) / scale
+            return true
+        }
+        out.bitmap = null
+        return false
     }
 
     /** Non-blocking tile lookup safe to call from Compose Canvas. Decodes off the UI thread. */
@@ -526,7 +689,10 @@ class MapDownloadManager(
         return File(tilesDir, "$layerKey/$z/$x/$y.png")
     }
 
-    private fun finishCancelled() {
+    private fun finishCancelled(notifyTilesChanged: Boolean = false) {
+        if (notifyTilesChanged) {
+            _tileRevision.update { it + 1 }
+        }
         _status.update {
             it.copy(
                 isDownloading = false,

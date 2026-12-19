@@ -156,6 +156,10 @@ data class TelemetryState(
     val hasFix: Boolean = false,
     val hasAltitude: Boolean = false,
     val isSimulating: Boolean = false,
+    val isEstimated: Boolean = false,
+    val estimatedAgeSec: Long = 0L,
+    val estimatedAnchorLat: Double? = null,
+    val estimatedAnchorLon: Double? = null,
     val isTrackingActive: Boolean = false,
     val isRecording: Boolean = false,
     val gpsStatusLabel: String = "SEARCHING GPS",
@@ -201,6 +205,7 @@ data class TelemetryState(
     val cockpitTheme: CockpitTheme = CockpitTheme.GLASS_CYAN,
     val keepScreenOn: Boolean = true,
     val batterySaverDim: Boolean = false,
+    val deadReckoningEnabled: Boolean = true,
     val hudOpen: Boolean = false,
     val hudMirrorMode: HudMirrorMode = HudMirrorMode.FLIP_V,
     val hudColor: HudColor = HudColor.GREEN

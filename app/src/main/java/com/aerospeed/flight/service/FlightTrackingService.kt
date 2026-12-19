@@ -60,6 +60,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         const val ACTION_PERMISSION_REVOKED = "com.aerospeed.action.PERMISSION_REVOKED"
 
         private const val IDLE_BG_STOP_MS = 15_000L
+        private const val DR_START_AGE_SEC = 15L
+        private const val MAX_DR_NO_ROUTE_AGE_SEC = 1_800L
+        private const val MAX_DR_ROUTE_AGE_SEC = 7_200L
+        private const val DR_MIN_SPEED_MS = 50.0
+        private const val DR_AIRBORNE_PHASE_MIN_SPEED_MS = 25.0
 
         @Volatile var isServiceRunning: Boolean = false
             private set
@@ -144,8 +149,18 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var lastPosElapsedMs = 0L
     private var lastAltElapsedMs = 0L
     private var lastNearestLookupMs = 0L
+    private var lastDrNearestLookupMs = 0L
     private var lastProfileSampleMs = 0L
     @Volatile private var lastNotifUpdateMs = 0L
+
+    private data class DrAnchor(
+        val lat: Double,
+        val lon: Double,
+        val speedMs: Double,
+        val trackDeg: Double,
+        val elapsedMs: Long
+    )
+    @Volatile private var drAnchor: DrAnchor? = null
 
     private var userPausedRecording = false
     private var lowSpeedGroundCount = 0
@@ -391,11 +406,19 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
         DiagnosticsLogger.log("SVC", "Stopping service reason=$reason")
         stopSimulator(resetAfter = false)
+        drAnchor = null
+        lastDrNearestLookupMs = 0L
         TelemetryStore.flushPendingPointsBlocking()
         TelemetryStore.setRecordingState(false)
         TelemetryStore.updateTelemetry {
             it.copy(
                 isTrackingActive = false,
+                isEstimated = false,
+                estimatedAgeSec = 0L,
+                lat = it.estimatedAnchorLat ?: it.lat,
+                lon = it.estimatedAnchorLon ?: it.lon,
+                estimatedAnchorLat = null,
+                estimatedAnchorLon = null,
                 hasFix = false,
                 hasAltitude = false,
                 isSimulating = false,
@@ -531,7 +554,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             val altDisplay = if (altU.isEmpty()) altStr else "$altStr $altU"
             val rec = if (t.isRecording) "● REC • " else ""
             val sim = if (t.isSimulating) "[SIM] " else ""
-            "$sim$rec$spd ${t.speedUnit.label} • $altDisplay • ${t.flightPhase.label}"
+            val est = if (t.isEstimated) "[EST] " else ""
+            "$sim$est$rec$spd ${t.speedUnit.label} • $altDisplay • ${t.flightPhase.label}"
         } else {
             when (t.gpsStatusLabel) {
                 "GPS OFF IN SETTINGS" -> "GPS off in system settings"
@@ -596,6 +620,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         altCandidateTimeMs = 0L
         pendingPhase = null
         pendingPhaseCount = 0
+        drAnchor = null
+        lastDrNearestLookupMs = 0L
     }
 
     private fun computeRealGpsStatusLabel(): String {
@@ -620,6 +646,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         TelemetryStore.updateTelemetry {
             it.copy(
                 hasFix = false,
+                isEstimated = false,
+                estimatedAgeSec = 0L,
+                lat = it.estimatedAnchorLat ?: it.lat,
+                lon = it.estimatedAnchorLon ?: it.lon,
+                estimatedAnchorLat = null,
+                estimatedAnchorLon = null,
                 gpsStatusLabel = "RESTARTING GPS...",
                 searchStartEpochMs = System.currentTimeMillis()
             )
@@ -805,18 +837,97 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 }
                 if (!cur.isSimulating && cur.hasFix && lastCallbackElapsedMs > 0L) {
                     val ageSec = (nowElapsed - lastCallbackElapsedMs) / 1000L
-                    if (ageSec >= 15L &&
-                        cur.gpsStatusLabel != "GPS OFF IN SETTINGS" &&
-                        cur.gpsStatusLabel != "TRACKING STOPPED"
-                    ) {
-                        DiagnosticsLogger.logThrottled(
-                            "gps_stale",
-                            30_000L,
-                            "GPS",
-                            "Signal stale age=${ageSec}s sats=${cur.satellitesInUse}/${cur.satellitesInView}"
-                        )
-                        TelemetryStore.updateTelemetry {
-                            it.copy(gpsStatusLabel = "SIGNAL STALE (${ageSec}s)")
+                    val terminalLabels = setOf(
+                        "GPS OFF IN SETTINGS",
+                        "TRACKING STOPPED",
+                        "PRECISE LOCATION NEEDED",
+                        "LOCATION DENIED",
+                        "NO GPS HARDWARE"
+                    )
+                    if (ageSec >= DR_START_AGE_SEC && cur.gpsStatusLabel !in terminalLabels) {
+                        val wasEstimated = cur.isEstimated
+                        var nowEstimated = false
+                        val anchor = drAnchor
+                        val hasRoute = cur.arrAirport != null
+                        val maxDrAge = if (hasRoute) MAX_DR_ROUTE_AGE_SEC else MAX_DR_NO_ROUTE_AGE_SEC
+                        val airborneEnough = anchor != null &&
+                            anchor.trackDeg.isFinite() &&
+                            (anchor.speedMs >= DR_MIN_SPEED_MS ||
+                                (anchor.speedMs >= DR_AIRBORNE_PHASE_MIN_SPEED_MS &&
+                                    cur.flightPhase in setOf(FlightPhase.CLIMB, FlightPhase.CRUISE, FlightPhase.DESCENT)))
+
+                        if (cur.deadReckoningEnabled && cur.isTrackingActive && airborneEnough && ageSec <= maxDrAge) {
+                            val dr = anchor!!
+                            val dtSec = ((nowElapsed - dr.elapsedMs) / 1000.0).coerceIn(0.0, maxDrAge.toDouble())
+                            val proj = AviationMath.projectDeadReckoning(
+                                anchorLat = dr.lat,
+                                anchorLon = dr.lon,
+                                anchorTrackDeg = dr.trackDeg,
+                                speedMs = dr.speedMs,
+                                elapsedSec = dtSec,
+                                destLat = cur.arrAirport?.lat,
+                                destLon = cur.arrAirport?.lon
+                            )
+                            val refreshedNearest: NearestPlace? = if (nowElapsed - lastDrNearestLookupMs >= 10_000L || !wasEstimated) {
+                                lastDrNearestLookupMs = nowElapsed
+                                TelemetryStore.assets.findNearestPlace(proj.lat, proj.lon)
+                            } else null
+
+                            TelemetryStore.updateTelemetry { latest ->
+                                if (drAnchor === anchor &&
+                                    !latest.isSimulating &&
+                                    latest.hasFix &&
+                                    latest.isTrackingActive &&
+                                    latest.deadReckoningEnabled &&
+                                    (SystemClock.elapsedRealtime() - lastCallbackElapsedMs) >= DR_START_AGE_SEC * 1000L
+                                ) {
+                                    nowEstimated = true
+                                    latest.copy(
+                                        isEstimated = true,
+                                        estimatedAgeSec = ageSec,
+                                        estimatedAnchorLat = dr.lat,
+                                        estimatedAnchorLon = dr.lon,
+                                        lat = proj.lat,
+                                        lon = proj.lon,
+                                        trackDeg = proj.trackDeg,
+                                        gpsStatusLabel = "ESTIMATED (${AviationMath.formatCompactAge(ageSec)})",
+                                        nearestPlace = refreshedNearest ?: latest.nearestPlace
+                                    )
+                                } else {
+                                    latest
+                                }
+                            }
+                            DiagnosticsLogger.logThrottled(
+                                "gps_dr",
+                                60_000L,
+                                "GPS",
+                                "Dead reckoning active age=${ageSec}s clamped=${proj.clampedToDestination} sats=${cur.satellitesInUse}/${cur.satellitesInView}"
+                            )
+                        } else {
+                            DiagnosticsLogger.logThrottled(
+                                "gps_stale",
+                                30_000L,
+                                "GPS",
+                                "Signal stale age=${ageSec}s sats=${cur.satellitesInUse}/${cur.satellitesInView}"
+                            )
+                            TelemetryStore.updateTelemetry { latest ->
+                                if (latest.isEstimated) {
+                                    latest.copy(
+                                        isEstimated = false,
+                                        estimatedAgeSec = 0L,
+                                        lat = latest.estimatedAnchorLat ?: latest.lat,
+                                        lon = latest.estimatedAnchorLon ?: latest.lon,
+                                        estimatedAnchorLat = null,
+                                        estimatedAnchorLon = null,
+                                        gpsStatusLabel = "SIGNAL STALE (${ageSec}s)"
+                                    )
+                                } else {
+                                    latest.copy(gpsStatusLabel = "SIGNAL STALE (${ageSec}s)")
+                                }
+                            }
+                        }
+                        if (wasEstimated != nowEstimated) {
+                            updateNotificationIfDue(force = true)
                         }
                     }
                 }
@@ -903,7 +1014,19 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     override fun onProviderDisabled(provider: String) {
         if (provider == LocationManager.GPS_PROVIDER && !TelemetryStore.telemetry.value.isSimulating) {
             DiagnosticsLogger.log("GPS", "GPS_PROVIDER disabled in settings")
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "GPS OFF IN SETTINGS") }
+            drAnchor = null
+            lastDrNearestLookupMs = 0L
+            TelemetryStore.updateTelemetry {
+                it.copy(
+                    isEstimated = false,
+                    estimatedAgeSec = 0L,
+                    lat = it.estimatedAnchorLat ?: it.lat,
+                    lon = it.estimatedAnchorLon ?: it.lon,
+                    estimatedAnchorLat = null,
+                    estimatedAnchorLon = null,
+                    gpsStatusLabel = "GPS OFF IN SETTINGS"
+                )
+            }
         }
     }
 
@@ -1014,7 +1137,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             TelemetryStore.updateTelemetry {
                 it.copy(
                     gpsAccuracyM = safeAccM,
-                    gpsStatusLabel = "WEAK GPS (±${safeAccM.roundToInt()}m)",
+                    gpsStatusLabel = if (it.isEstimated) it.gpsStatusLabel else "WEAK GPS (±${safeAccM.roundToInt()}m)",
                     lastFixEpochMs = System.currentTimeMillis()
                 )
             }
@@ -1318,6 +1441,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             else -> "EGM96"
         }
 
+        drAnchor = if (!isSim && finalTrack != null && smoothedSpeed.isFinite()) {
+            DrAnchor(lat, lon, smoothedSpeed, finalTrack, nowWallElapsedMs)
+        } else null
+        lastDrNearestLookupMs = 0L
+
         TelemetryStore.updateTelemetry {
             val updatedDist = if (isRecording) it.totalDistanceM + deltaDistM else it.totalDistanceM
             val updatedCount = if (isRecording) it.recordedPointCount + 1 else it.recordedPointCount
@@ -1333,6 +1461,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             it.copy(
                 hasFix = true,
                 hasAltitude = hasAltitude,
+                isEstimated = false,
+                estimatedAgeSec = 0L,
+                estimatedAnchorLat = null,
+                estimatedAnchorLon = null,
                 isRecording = isRecording,
                 gpsStatusLabel = statusLabel,
                 gpsAccuracyM = safeAccM,
@@ -1362,7 +1494,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         if (isRecording) {
             TelemetryStore.queueRecordedPoint(trackPoint)
         }
-        updateNotificationIfDue()
+        updateNotificationIfDue(force = cur.isEstimated)
     }
 
     /**
@@ -1383,6 +1515,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private fun startSimulator() {
         cancelIdleBgStop()
         stopSimulator(resetAfter = false)
+        drAnchor = null
+        lastDrNearestLookupMs = 0L
         // Flush any existing real flight safely first so we never destroy user's recorded data!
         TelemetryStore.flushPendingPoints()
         resetSession(scheduleIdleStop = false)
@@ -1532,6 +1666,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             TelemetryStore.updateTelemetry {
                 it.copy(
                     isSimulating = false,
+                    isEstimated = false,
+                    estimatedAgeSec = 0L,
+                    estimatedAnchorLat = null,
+                    estimatedAnchorLon = null,
                     isTrackingActive = locationUpdatesRegistered,
                     hasFix = false,
                     hasAltitude = false,

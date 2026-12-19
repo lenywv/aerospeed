@@ -212,6 +212,17 @@ fun AeroSpeedRoot(
                             }
                         )
                     }
+                    telemetry.isEstimated -> {
+                        GlobalBanner(
+                            message = "ESTIMATED (Dead Reckoning • ${AviationMath.formatCompactAge(telemetry.estimatedAgeSec)}) — Waiting for GPS",
+                            actionLabel = "SATELLITES",
+                            accentColor = colors.amber,
+                            textColor = colors.amber,
+                            buttonContainerColor = colors.amber,
+                            buttonContentColor = Color.Black,
+                            onAction = { activeTabName = AeroTab.SATS.name }
+                        )
+                    }
                     telemetry.gpsStatusLabel.startsWith("SIGNAL STALE") -> {
                         GlobalBanner(
                             message = "${telemetry.gpsStatusLabel} — Move phone closer to window",
@@ -349,6 +360,13 @@ fun AeroSpeedRoot(
                         subtitle = mslSubtitle,
                         checked = telemetry.useMslCorrection,
                         onToggle = { TelemetryStore.toggleMslCorrection() }
+                    )
+                    HorizontalDivider(color = colors.border.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 4.dp))
+                    PrefToggleRow(
+                        title = "Dead Reckoning on Signal Loss",
+                        subtitle = "Estimate position from last heading & speed when cabin GPS drops (not saved to GPX)",
+                        checked = telemetry.deadReckoningEnabled,
+                        onToggle = { TelemetryStore.toggleDeadReckoning() }
                     )
                 }
 
@@ -634,6 +652,7 @@ private fun CockpitTopBar(
             val dotColor = when {
                 telemetry.isSimulating -> colors.accent
                 isStopped -> colors.red
+                telemetry.isEstimated -> colors.amber
                 telemetry.hasFix && !telemetry.gpsStatusLabel.startsWith("SIGNAL STALE") -> colors.green
                 telemetry.gpsStatusLabel.contains("DENIED") ||
                     telemetry.gpsStatusLabel.contains("OFF") ||
@@ -644,8 +663,14 @@ private fun CockpitTopBar(
             val gpsText = when {
                 telemetry.isSimulating -> "SIM"
                 isStopped -> "OFF"
+                telemetry.isEstimated -> "EST"
                 telemetry.hasFix -> "±${telemetry.gpsAccuracyM.toInt()}m"
                 else -> "GPS"
+            }
+            val gpsTextColor = when {
+                isStopped -> colors.red
+                telemetry.isEstimated -> colors.amber
+                else -> colors.textPrimary
             }
 
             Box(
@@ -666,7 +691,7 @@ private fun CockpitTopBar(
                     Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
                     Text(
                         text = gpsText,
-                        style = monoStyle(10.sp, FontWeight.Bold, if (isStopped) colors.red else colors.textPrimary),
+                        style = monoStyle(10.sp, FontWeight.Bold, gpsTextColor),
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis

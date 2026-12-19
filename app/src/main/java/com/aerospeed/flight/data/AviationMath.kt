@@ -42,6 +42,104 @@ object AviationMath {
         return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
     }
 
+    data class DeadReckonResult(
+        val lat: Double,
+        val lon: Double,
+        val trackDeg: Double,
+        val clampedToDestination: Boolean
+    )
+
+    fun destinationPoint(
+        latDeg: Double,
+        lonDeg: Double,
+        bearingDeg: Double,
+        distanceMeters: Double
+    ): Pair<Double, Double> {
+        if (!latDeg.isFinite() || !lonDeg.isFinite()) return 0.0 to 0.0
+        val clampedLat = latDeg.coerceIn(-90.0, 90.0)
+        val normLon = if (lonDeg >= -180.0 && lonDeg < 180.0) lonDeg else {
+            ((((lonDeg + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
+        }
+        if (!bearingDeg.isFinite() || !distanceMeters.isFinite() || distanceMeters <= 0.0) {
+            return clampedLat to normLon
+        }
+        val phi1 = Math.toRadians(clampedLat)
+        val lam1 = Math.toRadians(normLon)
+        val theta = Math.toRadians(bearingDeg)
+        val delta = distanceMeters / EARTH_RADIUS_M
+        val sinPhi1 = sin(phi1)
+        val cosPhi1 = cos(phi1)
+        val sinDelta = sin(delta)
+        val cosDelta = cos(delta)
+        val sinPhi2 = (sinPhi1 * cosDelta + cosPhi1 * sinDelta * cos(theta)).coerceIn(-1.0, 1.0)
+        val phi2 = asin(sinPhi2)
+        val y = sin(theta) * sinDelta * cosPhi1
+        val x = cosDelta - sinPhi1 * sinPhi2
+        val lam2 = lam1 + atan2(y, x)
+        val lat2 = Math.toDegrees(phi2).coerceIn(-90.0, 90.0)
+        val lon2 = ((((Math.toDegrees(lam2) + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
+        return lat2 to lon2
+    }
+
+    fun projectDeadReckoning(
+        anchorLat: Double,
+        anchorLon: Double,
+        anchorTrackDeg: Double,
+        speedMs: Double,
+        elapsedSec: Double,
+        destLat: Double? = null,
+        destLon: Double? = null,
+        destStopBufferM: Double = 5_000.0
+    ): DeadReckonResult {
+        val safeLat = if (anchorLat.isFinite()) anchorLat.coerceIn(-90.0, 90.0) else 0.0
+        val safeLon = if (anchorLon.isFinite()) {
+            if (anchorLon >= -180.0 && anchorLon < 180.0) anchorLon else {
+                ((((anchorLon + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
+            }
+        } else 0.0
+        val normTrack = if (anchorTrackDeg.isFinite()) ((anchorTrackDeg % 360.0) + 360.0) % 360.0 else 0.0
+        if (!anchorLat.isFinite() || !anchorLon.isFinite() || !anchorTrackDeg.isFinite() ||
+            !speedMs.isFinite() || !elapsedSec.isFinite() || speedMs <= 0.0 || elapsedSec <= 0.0
+        ) {
+            return DeadReckonResult(safeLat, safeLon, normTrack, clampedToDestination = false)
+        }
+        val safeBuffer = if (destStopBufferM.isFinite() && destStopBufferM >= 0.0) destStopBufferM else 0.0
+        val rawDistM = speedMs * elapsedSec
+
+        if (destLat != null && destLon != null && destLat.isFinite() && destLon.isFinite()) {
+            val safeDestLat = destLat.coerceIn(-90.0, 90.0)
+            val safeDestLon = if (destLon >= -180.0 && destLon < 180.0) destLon else {
+                ((((destLon + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
+            }
+            val distToDest = haversineMeters(safeLat, safeLon, safeDestLat, safeDestLon)
+            val brngToDest = bearingDegrees(safeLat, safeLon, safeDestLat, safeDestLon)
+            if (abs(shortestAngleDelta(normTrack, brngToDest)) <= 45.0) {
+                if (distToDest <= safeBuffer) {
+                    return DeadReckonResult(safeLat, safeLon, brngToDest, clampedToDestination = true)
+                }
+                val maxDist = distToDest - safeBuffer
+                val clamped = rawDistM >= maxDist
+                val stepM = if (clamped) maxDist else rawDistM
+                val (estLat, estLon) = destinationPoint(safeLat, safeLon, brngToDest, stepM)
+                val updatedTrack = if (haversineMeters(estLat, estLon, safeDestLat, safeDestLon) > 1.0) {
+                    bearingDegrees(estLat, estLon, safeDestLat, safeDestLon)
+                } else {
+                    brngToDest
+                }
+                return DeadReckonResult(estLat, estLon, updatedTrack, clampedToDestination = clamped)
+            }
+        }
+
+        val (estLat, estLon) = destinationPoint(safeLat, safeLon, normTrack, rawDistM)
+        val movedM = haversineMeters(safeLat, safeLon, estLat, estLon)
+        val fwdTrack = if (movedM > 100.0 && abs(estLat) < 89.99) {
+            (bearingDegrees(estLat, estLon, safeLat, safeLon) + 180.0) % 360.0
+        } else {
+            normTrack
+        }
+        return DeadReckonResult(estLat, estLon, fwdTrack, clampedToDestination = false)
+    }
+
     fun greatCircleArc(
         lat1: Double,
         lon1: Double,
@@ -305,6 +403,15 @@ object AviationMath {
         val h = s / 3600
         val m = (s % 3600) / 60
         return "${h}h ${m.toString().padStart(2, '0')}m"
+    }
+
+    fun formatCompactAge(ageSec: Long): String {
+        val s = max(0L, ageSec)
+        return when {
+            s < 60L -> "${s}s"
+            s < 3600L -> String.format(Locale.US, "%dm %02ds", s / 60L, s % 60L)
+            else -> String.format(Locale.US, "%dh %02dm", s / 3600L, (s % 3600L) / 60L)
+        }
     }
 
     fun formatClockWithOffset(epochMs: Long, tzOffsetMinutes: Int): String {

@@ -132,6 +132,16 @@ fun HudOverlay(telemetry: TelemetryState) {
                 .graphicsLayer(scaleX = scaleX, scaleY = scaleY),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            if (telemetry.isEstimated) {
+                Text(
+                    text = "EST",
+                    style = monoStyle(statLabelSp, FontWeight.ExtraBold, Color(0xFFFFB020).copy(alpha = 0.9f)),
+                    letterSpacing = 1.6.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+            }
             Row(verticalAlignment = Alignment.Bottom) {
                 Text(
                     text = speedStr,
@@ -168,7 +178,12 @@ fun HudOverlay(telemetry: TelemetryState) {
         // Top Controls (tap anywhere to hide for pure reflection)
         if (controlsVisible) {
             val isSignalStale = telemetry.gpsStatusLabel.startsWith("SIGNAL STALE")
-            val showStaleGps = isSignalStale || (!telemetry.isTrackingActive && !telemetry.isSimulating)
+            val statusBadgeText = when {
+                telemetry.isEstimated -> "EST"
+                isSignalStale -> "GPS STALE"
+                !telemetry.isTrackingActive && !telemetry.isSimulating -> "GPS OFF"
+                else -> null
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -191,9 +206,9 @@ fun HudOverlay(telemetry: TelemetryState) {
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (showStaleGps) {
+                    if (statusBadgeText != null) {
                         Text(
-                            text = if (isSignalStale) "GPS STALE" else "GPS OFF",
+                            text = statusBadgeText,
                             style = monoStyle(10.sp, FontWeight.Bold, Color(0xFFFFB020).copy(alpha = 0.85f)),
                             maxLines = 1,
                             softWrap = false,

@@ -94,7 +94,11 @@ fun CockpitScreen(
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(colors.surface)
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+                .border(
+                    1.dp,
+                    if (telemetry.isEstimated) colors.amber.copy(alpha = 0.65f) else colors.border,
+                    RoundedCornerShape(10.dp)
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -107,7 +111,11 @@ fun CockpitScreen(
                         cm.setPrimaryClip(
                             ClipData.newPlainText("GPS", String.format(Locale.US, "%.5f, %.5f", telemetry.lat, telemetry.lon))
                         )
-                        Toast.makeText(context, "Coordinates copied", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            if (telemetry.isEstimated) "Estimated coordinates copied" else "Coordinates copied",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                     .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -115,10 +123,21 @@ fun CockpitScreen(
                 Icon(
                     Icons.Default.MyLocation,
                     contentDescription = null,
-                    tint = colors.accent,
+                    tint = if (telemetry.isEstimated) colors.amber else colors.accent,
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
+                if (telemetry.isEstimated) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(colors.amber.copy(alpha = 0.2f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
+                        Text("EST", style = monoStyle(9.sp, FontWeight.ExtraBold, colors.amber), maxLines = 1, softWrap = false)
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
                 val placeText = telemetry.nearestPlace?.let { p ->
                     val codePart = p.code?.let { " ($it)" } ?: ""
                     if (p.distanceNm < 8.0) "OVER ${p.name.uppercase()}$codePart"
@@ -192,7 +211,22 @@ fun CockpitScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("GROUND SPEED", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("GROUND SPEED", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
+                    if (telemetry.isEstimated) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.amber.copy(alpha = 0.2f))
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        ) {
+                            Text("EST", style = monoStyle(9.sp, FontWeight.ExtraBold, colors.amber), maxLines = 1, softWrap = false)
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))

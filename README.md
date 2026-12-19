@@ -29,7 +29,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 * **Nearest Place & Profile Chart:** Displays the closest city or airport (tap to copy coordinates to the clipboard), a clickable satellite count chip opening **Satellites**, and a live altitude/speed flight profile chart.
 
 ### Settings & Tools (Top-Bar Gear Button)
-* **Cockpit & Battery Preferences:** Full-row switches for **Keep Screen Awake**, **Night-Vision Red Cockpit**, **OLED Dimmed Battery Saver**, and **MSL Geoid Correction** (showing the active offset when locked).
+* **Cockpit & Battery Preferences:** Full-row switches for **Keep Screen Awake**, **Night-Vision Red Cockpit**, **OLED Dimmed Battery Saver**, **MSL Geoid Correction** (showing the active offset when locked), and **Dead Reckoning on Signal Loss**. When cabin GPS drops mid-flight, optional **ESTIMATED** mode projects your position from the last real heading and speed with clear amber badges and a dashed map path — estimated points are never saved to GPX logs.
 * **Demo Flight Simulator:** Start or stop the built-in simulated jet flight to test every screen from your desk (warns before saving & resetting an active live session).
 * **Diagnostics & Crash Log:** View size and share a rolling local log (capped at 200 KB) of service lifecycle, permission, GPS restart, and crash events — no coordinates or personal identifiers are recorded.
 

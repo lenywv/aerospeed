@@ -141,6 +141,21 @@ fun MapScreen(telemetry: TelemetryState) {
             emptyList()
         }
     }
+    val drArc = remember(
+        telemetry.isEstimated,
+        telemetry.estimatedAnchorLat,
+        telemetry.estimatedAnchorLon,
+        telemetry.lat,
+        telemetry.lon
+    ) {
+        val aLat = telemetry.estimatedAnchorLat
+        val aLon = telemetry.estimatedAnchorLon
+        if (telemetry.isEstimated && aLat != null && aLon != null) {
+            AviationMath.greatCircleArc(aLat, aLon, telemetry.lat, telemetry.lon, 24)
+        } else {
+            emptyList()
+        }
+    }
 
     val layerMode = uiState.layerMode
     val showTerminator = uiState.showTerminator
@@ -433,6 +448,7 @@ fun MapScreen(telemetry: TelemetryState) {
     val tileMatch = remember { MapDownloadManager.TileDrawMatch() }
     val tilePaint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG) }
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 8f)) }
+    val drRingDashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 5f)) }
     val labelPaint = remember {
         Paint().apply {
             isAntiAlias = true
@@ -1075,14 +1091,40 @@ fun MapScreen(telemetry: TelemetryState) {
                     drawPath(reusablePath, color = colors.accent, style = Stroke(width = 3.dp.toPx()))
                 }
 
+                // 8b. Dead-reckoning dashed projection arc & last real GPS fix anchor
+                if (telemetry.isEstimated && drArc.size >= 2) {
+                    reusablePath.rewind()
+                    var prevX = Float.NaN
+                    for (i in drArc.indices) {
+                        val (lat, lon) = drArc[i]
+                        val pt = lonLatToScreen(lon, lat)
+                        if (i == 0 || (!prevX.isNaN() && abs(pt.x - prevX) > wrapJumpThreshold)) {
+                            reusablePath.moveTo(pt.x, pt.y)
+                        } else {
+                            reusablePath.lineTo(pt.x, pt.y)
+                        }
+                        prevX = pt.x
+                    }
+                    drawPath(
+                        path = reusablePath,
+                        color = colors.amber.copy(alpha = 0.9f),
+                        style = Stroke(width = 2.4.dp.toPx(), pathEffect = dashEffect)
+                    )
+                    val anchorPt = lonLatToScreen(drArc.first().second, drArc.first().first)
+                    drawCircle(color = colors.accent, radius = 4.dp.toPx(), center = anchorPt)
+                }
+
                 // 9. Aircraft Icon + Range Ring
                 if (telemetry.hasFix || telemetry.isSimulating) {
                     val pos = lonLatToScreen(telemetry.lon, telemetry.lat)
                     drawCircle(
-                        color = colors.accent.copy(alpha = 0.25f),
+                        color = if (telemetry.isEstimated) colors.amber.copy(alpha = 0.7f) else colors.accent.copy(alpha = 0.25f),
                         radius = 22.dp.toPx(),
                         center = pos,
-                        style = Stroke(width = 1.2.dp.toPx())
+                        style = Stroke(
+                            width = if (telemetry.isEstimated) 1.6.dp.toPx() else 1.2.dp.toPx(),
+                            pathEffect = if (telemetry.isEstimated) drRingDashEffect else null
+                        )
                     )
                     rotate(degrees = (telemetry.trackDeg ?: 0.0).toFloat(), pivot = pos) {
                         val s = 1.15.dp.toPx()
@@ -1106,7 +1148,17 @@ fun MapScreen(telemetry: TelemetryState) {
                             lineTo(pos.x - 2 * s, pos.y - 3 * s)
                             close()
                         }
-                        drawPath(reusablePath, color = colors.textPrimary)
+                        drawPath(reusablePath, color = if (telemetry.isEstimated) colors.amber else colors.textPrimary)
+                    }
+                    if (telemetry.isEstimated) {
+                        tryDrawLabel(
+                            text = "EST",
+                            x = pos.x + 15.dp.toPx(),
+                            y = pos.y + 4.dp.toPx(),
+                            textSizePx = 10.dp.toPx(),
+                            colorArgb = colors.amber.toArgb(),
+                            forceDraw = true
+                        )
                     }
                 }
             }
@@ -1546,10 +1598,11 @@ fun MapScreen(telemetry: TelemetryState) {
                             "ETA ${AviationMath.formatRemainingHm((remM / spd).toLong())}"
                         } else null
                     }
-                    val teleLine = if (etaText != null) "$speedText • $altText • $etaText" else "$speedText • $altText"
+                    val baseTeleLine = if (etaText != null) "$speedText • $altText • $etaText" else "$speedText • $altText"
+                    val teleLine = if (telemetry.isEstimated) "EST • $baseTeleLine" else baseTeleLine
                     Text(
                         text = teleLine,
-                        style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
+                        style = monoStyle(10.sp, FontWeight.Bold, if (telemetry.isEstimated) colors.amber else colors.accent),
                         maxLines = 1,
                         softWrap = false,
                         overflow = TextOverflow.Ellipsis

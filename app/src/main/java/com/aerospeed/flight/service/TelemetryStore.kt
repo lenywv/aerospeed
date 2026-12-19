@@ -30,6 +30,7 @@ object TelemetryStore {
     private const val KEY_WAS_RECORDING = "was_recording_active"
     private const val KEY_LOC_PERM_REQUESTED = "loc_permission_requested"
     private const val KEY_NOTIF_PERM_REQUESTED = "notif_permission_requested"
+    private const val KEY_DEAD_RECKONING = "dead_reckoning_enabled"
     private const val RESUME_WINDOW_MS = 30L * 60_000L
 
     private val scopeErrorHandler = CoroutineExceptionHandler { _, throwable ->
@@ -118,6 +119,7 @@ object TelemetryStore {
             }.getOrDefault(CockpitTheme.GLASS_CYAN)
             val useMsl = prefs.getBoolean("use_msl", true)
             val keepScreen = prefs.getBoolean("keep_screen", true)
+            val deadReckoning = prefs.getBoolean(KEY_DEAD_RECKONING, true)
             val dep = assets.findAirportByCode(prefs.getString("dep_code", null))
             val arr = assets.findAirportByCode(prefs.getString("arr_code", null))
             val arc = if (dep != null && arr != null && dep.code != arr.code) {
@@ -136,6 +138,7 @@ object TelemetryStore {
                         cockpitTheme = if ("theme" !in modified) theme else it.cockpitTheme,
                         useMslCorrection = if ("use_msl" !in modified) useMsl else it.useMslCorrection,
                         keepScreenOn = if ("keep_screen" !in modified) keepScreen else it.keepScreenOn,
+                        deadReckoningEnabled = if ("dead_reckoning" !in modified) deadReckoning else it.deadReckoningEnabled,
                         depAirport = if (applyRoute) dep else it.depAirport,
                         arrAirport = if (applyRoute) arr else it.arrAirport,
                         routeArc = if (applyRoute) arc else it.routeArc
@@ -254,6 +257,28 @@ object TelemetryStore {
 
     fun toggleBatterySaverDim() {
         _telemetry.update { it.copy(batterySaverDim = !it.batterySaverDim) }
+    }
+
+    fun toggleDeadReckoning() {
+        val next = !_telemetry.value.deadReckoningEnabled
+        synchronized(prefLock) { userModifiedPrefs.add("dead_reckoning") }
+        prefs.edit().putBoolean(KEY_DEAD_RECKONING, next).apply()
+        _telemetry.update {
+            if (!next && it.isEstimated) {
+                it.copy(
+                    deadReckoningEnabled = false,
+                    isEstimated = false,
+                    estimatedAgeSec = 0L,
+                    lat = it.estimatedAnchorLat ?: it.lat,
+                    lon = it.estimatedAnchorLon ?: it.lon,
+                    estimatedAnchorLat = null,
+                    estimatedAnchorLon = null,
+                    gpsStatusLabel = "SIGNAL STALE (${it.estimatedAgeSec.coerceAtLeast(15L)}s)"
+                )
+            } else {
+                it.copy(deadReckoningEnabled = next)
+            }
+        }
     }
 
     fun setHudOpen(open: Boolean) {
@@ -570,7 +595,11 @@ object TelemetryStore {
                 liveTrail = emptyList(),
                 profileSamples = emptyList(),
                 vsiFpm = 0.0,
-                smoothedEtaSpeedMs = 0.0
+                smoothedEtaSpeedMs = 0.0,
+                isEstimated = false,
+                estimatedAgeSec = 0L,
+                estimatedAnchorLat = null,
+                estimatedAnchorLon = null
             )
         }
         dbExecutor.execute {

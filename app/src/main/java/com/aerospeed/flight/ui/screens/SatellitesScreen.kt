@@ -115,7 +115,14 @@ fun SatellitesScreen(
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 SubMetric("IN FIX", telemetry.satellitesInUse.toString())
                 SubMetric("IN VIEW", telemetry.satellitesInView.toString())
-                SubMetric("ACCURACY", if (telemetry.hasFix && safeAcc != null) "±${safeAcc.roundToInt()}m" else "---")
+                SubMetric(
+                    "ACCURACY",
+                    when {
+                        telemetry.isEstimated -> "EST"
+                        telemetry.hasFix && safeAcc != null -> "±${safeAcc.roundToInt()}m"
+                        else -> "---"
+                    }
+                )
                 val constCount = telemetry.satellites.filter { it.usedInFix }.map { it.constellation }.distinct().size
                 SubMetric("SYSTEMS", constCount.toString())
             }
@@ -128,7 +135,11 @@ fun SatellitesScreen(
                 ) {
                     Text(
                         text = telemetry.gpsStatusLabel,
-                        style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                        style = monoStyle(
+                            10.sp,
+                            FontWeight.Bold,
+                            if (telemetry.isEstimated || telemetry.gpsStatusLabel.startsWith("SIGNAL STALE")) colors.amber else colors.textMuted
+                        ),
                         modifier = Modifier.weight(1f)
                     )
                     Button(

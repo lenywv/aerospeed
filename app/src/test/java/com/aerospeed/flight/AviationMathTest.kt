@@ -503,6 +503,142 @@ class AviationMathTest {
     }
 
     @Test
+    fun destinationPointRoundTripsAndGuardsEdgeCases() {
+        val startLat = 28.5562
+        val startLon = 77.1000
+        val distM = 250_000.0
+        for (brng in listOf(0.0, 90.0, 180.0, 270.0, 317.5)) {
+            val (lat2, lon2) = AviationMath.destinationPoint(startLat, startLon, brng, distM)
+            assertEquals("dist for brng=$brng", distM, AviationMath.haversineMeters(startLat, startLon, lat2, lon2), 2.0)
+            val gotBrng = AviationMath.bearingDegrees(startLat, startLon, lat2, lon2)
+            assertEquals("brng=$brng", 0.0, AviationMath.shortestAngleDelta(brng, gotBrng), 0.05)
+        }
+
+        // Antimeridian crossing stays normalized in [-180.0, 180.0)
+        val (wrapLat, wrapLon) = AviationMath.destinationPoint(0.0, 179.5, 90.0, 200_000.0)
+        assertEquals(0.0, wrapLat, 1e-6)
+        assertTrue("Expected negative lon after crossing east past 180°, got $wrapLon", wrapLon in -180.0..-170.0)
+
+        val (_, wrapWestLon) = AviationMath.destinationPoint(0.0, -179.5, 270.0, 200_000.0)
+        assertTrue("Expected positive lon after crossing west past -180°, got $wrapWestLon", wrapWestLon in 170.0..<180.0)
+
+        // Pole clamping stays finite and inside [-90, 90]
+        val (poleLat, poleLon) = AviationMath.destinationPoint(89.0, 10.0, 0.0, 500_000.0)
+        assertTrue(poleLat.isFinite() && poleLat in -90.0..90.0)
+        assertTrue(poleLon.isFinite() && poleLon >= -180.0 && poleLon < 180.0)
+
+        // Zero, negative, and NaN guards return safe values
+        assertEquals(startLat to startLon, AviationMath.destinationPoint(startLat, startLon, 90.0, 0.0))
+        assertEquals(startLat to startLon, AviationMath.destinationPoint(startLat, startLon, 90.0, -500.0))
+        assertEquals(startLat to startLon, AviationMath.destinationPoint(startLat, startLon, Double.NaN, 1000.0))
+        assertEquals(0.0 to 0.0, AviationMath.destinationPoint(Double.NaN, startLon, 90.0, 1000.0))
+        assertEquals(0.0 to 0.0, AviationMath.destinationPoint(startLat, Double.POSITIVE_INFINITY, 90.0, 1000.0))
+    }
+
+    @Test
+    fun projectDeadReckoningHandlesRouteClampingOffRouteAndGuards() {
+        val depLat = 28.5562
+        val depLon = 77.1000
+        val arrLat = 25.2532
+        val arrLon = 55.3657
+        val totalDist = AviationMath.haversineMeters(depLat, depLon, arrLat, arrLon)
+        val brngToArr = AviationMath.bearingDegrees(depLat, depLon, arrLat, arrLon)
+
+        // Route-aligned coasting advances toward destination without clamping
+        val mid = AviationMath.projectDeadReckoning(
+            anchorLat = depLat,
+            anchorLon = depLon,
+            anchorTrackDeg = brngToArr + 12.0,
+            speedMs = 250.0,
+            elapsedSec = 600.0,
+            destLat = arrLat,
+            destLon = arrLon
+        )
+        assertFalse(mid.clampedToDestination)
+        assertEquals(150_000.0, AviationMath.haversineMeters(depLat, depLon, mid.lat, mid.lon), 25.0)
+        assertTrue(AviationMath.haversineMeters(mid.lat, mid.lon, arrLat, arrLon) < totalDist)
+
+        // Long coast clamps 5 km before destination
+        val clamped = AviationMath.projectDeadReckoning(
+            anchorLat = depLat,
+            anchorLon = depLon,
+            anchorTrackDeg = brngToArr,
+            speedMs = 250.0,
+            elapsedSec = 20_000.0,
+            destLat = arrLat,
+            destLon = arrLon,
+            destStopBufferM = 5_000.0
+        )
+        assertTrue(clamped.clampedToDestination)
+        assertEquals(5_000.0, AviationMath.haversineMeters(clamped.lat, clamped.lon, arrLat, arrLon), 5.0)
+
+        // Already inside stop buffer holds anchor
+        val (nearLat, nearLon) = AviationMath.destinationPoint(arrLat, arrLon, (brngToArr + 180.0) % 360.0, 2_000.0)
+        val held = AviationMath.projectDeadReckoning(
+            anchorLat = nearLat,
+            anchorLon = nearLon,
+            anchorTrackDeg = brngToArr,
+            speedMs = 200.0,
+            elapsedSec = 30.0,
+            destLat = arrLat,
+            destLon = arrLon,
+            destStopBufferM = 5_000.0
+        )
+        assertTrue(held.clampedToDestination)
+        assertEquals(nearLat, held.lat, 1e-9)
+        assertEquals(nearLon, held.lon, 1e-9)
+
+        // Off-route (> 45°) ignores destination and coasts on anchor track
+        val offTrack = (brngToArr + 90.0) % 360.0
+        val offRoute = AviationMath.projectDeadReckoning(
+            anchorLat = depLat,
+            anchorLon = depLon,
+            anchorTrackDeg = offTrack,
+            speedMs = 200.0,
+            elapsedSec = 100.0,
+            destLat = arrLat,
+            destLon = arrLon
+        )
+        assertFalse(offRoute.clampedToDestination)
+        val gotOffBrng = AviationMath.bearingDegrees(depLat, depLon, offRoute.lat, offRoute.lon)
+        assertEquals(0.0, AviationMath.shortestAngleDelta(offTrack, gotOffBrng), 0.1)
+
+        // No route coasts straight ahead
+        val noRoute = AviationMath.projectDeadReckoning(0.0, 10.0, 90.0, 200.0, 50.0)
+        assertFalse(noRoute.clampedToDestination)
+        assertEquals(10_000.0, AviationMath.haversineMeters(0.0, 10.0, noRoute.lat, noRoute.lon), 2.0)
+
+        // Negative elapsed, zero speed, and NaN return anchor cleanly
+        val neg = AviationMath.projectDeadReckoning(depLat, depLon, 90.0, 200.0, -10.0)
+        assertEquals(depLat, neg.lat, 1e-9)
+        assertEquals(depLon, neg.lon, 1e-9)
+        assertFalse(neg.clampedToDestination)
+
+        val zeroSpd = AviationMath.projectDeadReckoning(depLat, depLon, 90.0, 0.0, 60.0)
+        assertEquals(depLat, zeroSpd.lat, 1e-9)
+        assertEquals(depLon, zeroSpd.lon, 1e-9)
+
+        val nanInput = AviationMath.projectDeadReckoning(Double.NaN, depLon, 90.0, 200.0, 60.0)
+        assertTrue(nanInput.lat.isFinite() && nanInput.lon.isFinite())
+    }
+
+    @Test
+    fun formatCompactAgeIsUsLocaleSafe() {
+        val prev = Locale.getDefault()
+        try {
+            for (loc in listOf(Locale("tr", "TR"), Locale.GERMANY)) {
+                Locale.setDefault(loc)
+                assertEquals("0s", AviationMath.formatCompactAge(-5L))
+                assertEquals("42s", AviationMath.formatCompactAge(42L))
+                assertEquals("2m 15s", AviationMath.formatCompactAge(135L))
+                assertEquals("1h 05m", AviationMath.formatCompactAge(3900L))
+            }
+        } finally {
+            Locale.setDefault(prev)
+        }
+    }
+
+    @Test
     fun mercatorRoundTripIsExact() {
         val lat = 28.5562
         val y = AviationMath.latToMercatorY(lat)

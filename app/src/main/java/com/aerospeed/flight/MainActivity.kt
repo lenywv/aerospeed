@@ -209,13 +209,8 @@ class MainActivity : ComponentActivity() {
         val coarse = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        val bg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContextCompat.checkSelfPermission(
-                this, Manifest.permission.ACCESS_BACKGROUND_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-        } else true
         val notif = hasNotificationPermissionGranted()
-        val snapshot = "fine=$fine coarse=$coarse bg=$bg notif=$notif"
+        val snapshot = "fine=$fine coarse=$coarse notif=$notif"
         if (!onlyOnChange || snapshot != lastLoggedPermSnapshot) {
             lastLoggedPermSnapshot = snapshot
             DiagnosticsLogger.log("PERM", "$source $snapshot")

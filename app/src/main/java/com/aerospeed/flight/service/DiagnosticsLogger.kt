@@ -92,7 +92,6 @@ object DiagnosticsLogger {
 
     @Volatile private var writer: RollingLogWriter? = null
     @Volatile private var crashHandlerInstalled = false
-    @Volatile private var appContext: Context? = null
 
     private val throttleLock = Any()
     private val lastLoggedByKey = HashMap<String, Long>()
@@ -108,7 +107,6 @@ object DiagnosticsLogger {
     fun init(context: Context) {
         val ctx = context.applicationContext
         synchronized(this) {
-            appContext = ctx
             if (writer == null) {
                 writer = RollingLogWriter(File(ctx.filesDir, "diagnostics/diagnostics.log"))
             }
@@ -171,11 +169,6 @@ object DiagnosticsLogger {
         val coarse = ContextCompat.checkSelfPermission(
             ctx, Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        val bg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContextCompat.checkSelfPermission(
-                ctx, Manifest.permission.ACCESS_BACKGROUND_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-        } else true
         val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
                 ctx, Manifest.permission.POST_NOTIFICATIONS
@@ -193,7 +186,7 @@ object DiagnosticsLogger {
             appendLine("exported_utc=$exportedUtc")
             appendLine("app_version=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("android_sdk=${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
-            appendLine("perm_fine=$fine perm_coarse=$coarse perm_bg=$bg perm_notif=$notif gps_enabled=$gpsEnabled")
+            appendLine("perm_fine=$fine perm_coarse=$coarse perm_notif=$notif gps_enabled=$gpsEnabled")
             appendLine("--- diagnostics.log (${writer?.sizeBytes() ?: 0L} bytes) ---")
             append(if (body.isBlank()) "(no events logged yet)\n" else body)
         }

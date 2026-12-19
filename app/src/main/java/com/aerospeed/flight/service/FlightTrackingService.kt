@@ -430,7 +430,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_stat_flight)
             .setContentTitle("AeroSpeed Flight Telemetry")
             .setContentText(text)
             .setOngoing(true)

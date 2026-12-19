@@ -76,10 +76,7 @@ class RollingLogWriter(
             out.write(tail, lineStart, tail.size - lineStart)
             out.flush()
         }
-        if (file.exists() && !file.delete()) {
-            tmp.copyTo(file, overwrite = true)
-            tmp.delete()
-        } else if (!tmp.renameTo(file)) {
+        if (!tmp.renameTo(file)) {
             tmp.copyTo(file, overwrite = true)
             tmp.delete()
         }
@@ -202,6 +199,7 @@ object DiagnosticsLogger {
         }
 
         val exportsDir = File(ctx.cacheDir, "exports").apply { mkdirs() }
+        com.aerospeed.flight.data.FlightDatabase.pruneOldExports(exportsDir)
         val fileName = "AeroSpeed_Diagnostics_${System.currentTimeMillis() / 1000}.txt"
         val outFile = File(exportsDir, fileName)
         outFile.writeText(snapshot, Charsets.UTF_8)

@@ -46,16 +46,22 @@ fun FlightsScreen(telemetry: TelemetryState) {
 
     var confirmReset by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<FlightRecord?>(null) }
-    var debugLogBytes by remember { mutableStateOf(DiagnosticsLogger.getLogSizeBytes()) }
+    var debugLogBytes by remember { mutableLongStateOf(0L) }
+    var exportingFlightId by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(Unit) {
+        debugLogBytes = withContext(Dispatchers.IO) { DiagnosticsLogger.getLogSizeBytes() }
+    }
 
     val dateFmt = remember { SimpleDateFormat("dd MMM yyyy • HH:mm", Locale.getDefault()) }
 
     fun shareDebugLog() {
         scope.launch {
-            val uri = withContext(Dispatchers.IO) {
-                runCatching { DiagnosticsLogger.exportLogSnapshotUri(context) }.getOrNull()
+            val (uri, sizeBytes) = withContext(Dispatchers.IO) {
+                val exported = runCatching { DiagnosticsLogger.exportLogSnapshotUri(context) }.getOrNull()
+                exported to DiagnosticsLogger.getLogSizeBytes()
             }
-            debugLogBytes = DiagnosticsLogger.getLogSizeBytes()
+            debugLogBytes = sizeBytes
             if (uri == null) {
                 Toast.makeText(context, "Unable to export debug log.", Toast.LENGTH_SHORT).show()
                 return@launch
@@ -76,26 +82,32 @@ fun FlightsScreen(telemetry: TelemetryState) {
     }
 
     fun shareFlightGpx(record: FlightRecord) {
+        if (exportingFlightId != null) return
+        exportingFlightId = record.id
         scope.launch {
-            val uri = withContext(Dispatchers.IO) {
-                TelemetryStore.flushPendingPointsBlocking()
-                runCatching { TelemetryStore.db.exportFlightToGpxUri(record, null) }.getOrNull()
-            }
-            if (uri == null) {
-                Toast.makeText(context, "No GPS points recorded in this flight yet.", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "*/*"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "AeroSpeed Flight Track GPX")
-                clipData = ClipData.newRawUri("AeroSpeed Flight Track GPX", uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            runCatching {
-                context.startActivity(Intent.createChooser(intent, "Share GPX Flight Track"))
-            }.onFailure {
-                Toast.makeText(context, "Unable to open share sheet.", Toast.LENGTH_SHORT).show()
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    TelemetryStore.flushPendingPointsBlocking()
+                    runCatching { TelemetryStore.db.exportFlightToGpxUri(record, null) }.getOrNull()
+                }
+                if (uri == null) {
+                    Toast.makeText(context, "No GPS points recorded in this flight yet.", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, "AeroSpeed Flight Track GPX")
+                    clipData = ClipData.newRawUri("AeroSpeed Flight Track GPX", uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(intent, "Share GPX Flight Track"))
+                }.onFailure {
+                    Toast.makeText(context, "Unable to open share sheet.", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                exportingFlightId = null
             }
         }
     }
@@ -295,8 +307,19 @@ fun FlightsScreen(telemetry: TelemetryState) {
                             )
                         }
                         Row {
-                            IconButton(onClick = { shareFlightGpx(flight) }) {
-                                Icon(Icons.Default.Share, contentDescription = "Export GPX", tint = colors.accent)
+                            IconButton(
+                                onClick = { shareFlightGpx(flight) },
+                                enabled = (exportingFlightId == null)
+                            ) {
+                                if (exportingFlightId == flight.id) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.accent
+                                    )
+                                } else {
+                                    Icon(Icons.Default.Share, contentDescription = "Export GPX", tint = colors.accent)
+                                }
                             }
                             IconButton(onClick = { deleteCandidate = flight }) {
                                 Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = colors.red)

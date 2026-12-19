@@ -9,7 +9,10 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import com.aerospeed.flight.BuildConfig
 import com.aerospeed.flight.service.DiagnosticsLogger
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -272,26 +275,73 @@ class FlightDatabase(private val context: Context) :
     }
 
     fun exportFlightToGpxUri(flight: FlightRecord, overridePoints: List<TrackPoint>? = null): Uri? {
-        val pts = overridePoints ?: getTrackPoints(flight.id)
-        if (pts.isEmpty()) return null
-
-        val routeLabel = routeLabelFor(flight)
-        val gpxXml = buildGpxXml(flight, pts)
-
         val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        pruneOldExports(exportsDir)
+        val routeLabel = routeLabelFor(flight)
         val fileName = "AeroSpeed_${routeLabel}_${flight.startTimeMs / 1000}.gpx"
         val outFile = File(exportsDir, fileName)
-        outFile.writeText(gpxXml)
+        val tmpFile = File(exportsDir, "$fileName.tmp")
+
+        val writtenCount = try {
+            BufferedWriter(OutputStreamWriter(FileOutputStream(tmpFile), Charsets.UTF_8), 32 * 1024).use { writer ->
+                if (overridePoints != null) {
+                    writeGpxXml(writer, flight, overridePoints.asSequence())
+                } else {
+                    readableDatabase.rawQuery(
+                        "SELECT $TRACK_POINT_COLUMNS FROM track_points WHERE flight_id = ? ORDER BY id ASC",
+                        arrayOf(flight.id.toString())
+                    ).use { c ->
+                        writeGpxXml(
+                            writer,
+                            flight,
+                            sequence {
+                                while (c.moveToNext()) {
+                                    yield(readTrackPoint(c))
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            throw e
+        }
+
+        if (writtenCount == 0) {
+            runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            return null
+        }
+
+        if (!tmpFile.renameTo(outFile)) {
+            try {
+                tmpFile.copyTo(outFile, overwrite = true)
+            } finally {
+                runCatching { if (tmpFile.exists()) tmpFile.delete() }
+            }
+        }
 
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
     }
 
     companion object {
         const val DB_VERSION = 2
+        const val GPX_EXT_NS = "https://aerospeed.app/gpx/1"
 
         private const val TRACK_POINT_COLUMNS =
             "lat, lon, msl_alt_m, wgs_alt_m, speed_ms, heading_deg, pressure_hpa, timestamp_ms, " +
                 "h_acc_m, v_acc_m, sats_used, sats_view, flight_phase, alt_source"
+
+        fun pruneOldExports(exportsDir: File, maxAgeMs: Long = 24L * 60L * 60L * 1000L) {
+            runCatching {
+                val cutoff = System.currentTimeMillis() - maxAgeMs
+                exportsDir.listFiles()?.forEach { f ->
+                    if (f.isFile && (f.name.endsWith(".tmp") || f.lastModified() < cutoff)) {
+                        f.delete()
+                    }
+                }
+            }
+        }
 
         private fun routeLabelFor(flight: FlightRecord): String =
             if (!flight.depCode.isNullOrBlank() && !flight.arrCode.isNullOrBlank()) {
@@ -313,57 +363,75 @@ class FlightDatabase(private val context: Context) :
             }
         }
 
-        fun buildGpxXml(flight: FlightRecord, pts: List<TrackPoint>): String {
+        fun writeGpxXml(writer: Appendable, flight: FlightRecord, points: Sequence<TrackPoint>): Int {
             val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("UTC")
             }
+            val reusableDate = Date(flight.startTimeMs)
             val safeLabel = escapeXml(routeLabelFor(flight))
 
-            val sb = StringBuilder(pts.size * 260 + 512)
-            sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-            sb.append("<gpx version=\"1.1\" creator=\"AeroSpeed Android v${BuildConfig.VERSION_NAME}\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
-            sb.append("  <metadata>\n")
-            sb.append("    <name>$safeLabel - AeroSpeed</name>\n")
-            sb.append("    <time>${iso.format(Date(flight.startTimeMs))}</time>\n")
-            sb.append("  </metadata>\n")
-            sb.append("  <trk>\n")
-            sb.append("    <name>$safeLabel</name>\n")
-            sb.append("    <trkseg>\n")
-            for (pt in pts) {
-                val ext = buildString(128) {
-                    append(String.format(Locale.US, "<speed>%.2f</speed><course>%.1f</course>", pt.speedMs, pt.headingDeg))
-                    if (pt.pressureHpa != null) {
-                        append(String.format(Locale.US, "<cabin_hpa>%.1f</cabin_hpa>", pt.pressureHpa))
-                    }
-                    if (pt.hAccM != null) {
-                        append(String.format(Locale.US, "<h_acc>%.1f</h_acc>", pt.hAccM))
-                    }
-                    if (pt.vAccM != null) {
-                        append(String.format(Locale.US, "<v_acc>%.1f</v_acc>", pt.vAccM))
-                    }
-                    if (pt.satsUsed != null && pt.satsInView != null) {
-                        append(String.format(Locale.US, "<sats>%d/%d</sats>", pt.satsUsed, pt.satsInView))
-                    }
-                    if (!pt.flightPhase.isNullOrBlank()) {
-                        append("<phase>").append(escapeXml(pt.flightPhase)).append("</phase>")
-                    }
-                    if (!pt.altSource.isNullOrBlank()) {
-                        append("<alt_src>").append(escapeXml(pt.altSource)).append("</alt_src>")
-                    }
+            writer.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+            writer.append("<gpx version=\"1.1\" creator=\"AeroSpeed Android v${BuildConfig.VERSION_NAME}\" xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:as=\"$GPX_EXT_NS\">\n")
+            writer.append("  <metadata>\n")
+            writer.append("    <name>$safeLabel - AeroSpeed</name>\n")
+            writer.append("    <time>${iso.format(reusableDate)}</time>\n")
+            writer.append("  </metadata>\n")
+            writer.append("  <trk>\n")
+            writer.append("    <name>$safeLabel</name>\n")
+            writer.append("    <trkseg>\n")
+
+            var count = 0
+            for (pt in points) {
+                if (!pt.lat.isFinite() || !pt.lon.isFinite() || pt.lat !in -90.0..90.0 || pt.lon !in -180.0..180.0) {
+                    continue
                 }
-                sb.append(
+                val safeEle = if (pt.mslAltM.isFinite()) pt.mslAltM else 0.0
+                reusableDate.time = pt.timestampMs
+
+                writer.append(
                     String.format(
                         Locale.US,
-                        "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><ele>%.1f</ele><time>%s</time><extensions>%s</extensions></trkpt>\n",
+                        "      <trkpt lat=\"%.6f\" lon=\"%.6f\"><ele>%.1f</ele><time>%s</time><extensions>",
                         pt.lat,
                         pt.lon,
-                        pt.mslAltM,
-                        iso.format(Date(pt.timestampMs)),
-                        ext
+                        safeEle,
+                        iso.format(reusableDate)
                     )
                 )
+                if (pt.speedMs.isFinite()) {
+                    writer.append(String.format(Locale.US, "<as:speed>%.2f</as:speed>", pt.speedMs))
+                }
+                if (pt.headingDeg.isFinite()) {
+                    writer.append(String.format(Locale.US, "<as:course>%.1f</as:course>", pt.headingDeg))
+                }
+                if (pt.pressureHpa != null && pt.pressureHpa.isFinite()) {
+                    writer.append(String.format(Locale.US, "<as:cabin_hpa>%.1f</as:cabin_hpa>", pt.pressureHpa))
+                }
+                if (pt.hAccM != null && pt.hAccM.isFinite()) {
+                    writer.append(String.format(Locale.US, "<as:h_acc>%.1f</as:h_acc>", pt.hAccM))
+                }
+                if (pt.vAccM != null && pt.vAccM.isFinite()) {
+                    writer.append(String.format(Locale.US, "<as:v_acc>%.1f</as:v_acc>", pt.vAccM))
+                }
+                if (pt.satsUsed != null && pt.satsInView != null) {
+                    writer.append(String.format(Locale.US, "<as:sats>%d/%d</as:sats>", pt.satsUsed, pt.satsInView))
+                }
+                if (!pt.flightPhase.isNullOrBlank()) {
+                    writer.append("<as:phase>").append(escapeXml(pt.flightPhase)).append("</as:phase>")
+                }
+                if (!pt.altSource.isNullOrBlank()) {
+                    writer.append("<as:alt_src>").append(escapeXml(pt.altSource)).append("</as:alt_src>")
+                }
+                writer.append("</extensions></trkpt>\n")
+                count++
             }
-            sb.append("    </trkseg>\n  </trk>\n</gpx>\n")
+            writer.append("    </trkseg>\n  </trk>\n</gpx>\n")
+            return count
+        }
+
+        fun buildGpxXml(flight: FlightRecord, pts: List<TrackPoint>): String {
+            val sb = StringBuilder(pts.size * 280 + 512)
+            writeGpxXml(sb, flight, pts.asSequence())
             return sb.toString()
         }
     }

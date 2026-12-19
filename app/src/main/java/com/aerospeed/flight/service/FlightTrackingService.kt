@@ -30,6 +30,7 @@ import com.aerospeed.flight.MainActivity
 import com.aerospeed.flight.R
 import com.aerospeed.flight.data.*
 import kotlinx.coroutines.*
+import java.util.Locale
 import kotlin.math.*
 
 /**
@@ -87,12 +88,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var lastLat = Double.NaN
     private var lastLon = Double.NaN
     private var lastAltM = Double.NaN
+    private var lastAcceptedAccuracyM = Float.POSITIVE_INFINITY
     @Volatile private var lastCallbackElapsedMs = 0L
     private var lastPosElapsedMs = 0L
     private var lastAltElapsedMs = 0L
     private var lastNearestLookupMs = 0L
     private var lastProfileSampleMs = 0L
     @Volatile private var lastNotifUpdateMs = 0L
+
+    private var userPausedRecording = false
+    private var lowSpeedGroundCount = 0
 
     // Coherent resync guards for cabin multipath horizontal & vertical jumps
     private var jumpCandidateLat = Double.NaN
@@ -320,6 +325,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         lastLat = Double.NaN
         lastLon = Double.NaN
         lastAltM = Double.NaN
+        lastAcceptedAccuracyM = Float.POSITIVE_INFINITY
         lastCallbackElapsedMs = 0L
         lastPosElapsedMs = 0L
         lastAltElapsedMs = 0L
@@ -492,15 +498,32 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private fun startHousekeepingTimer() {
         timerJob?.cancel()
         timerJob = serviceScope.launch {
+            var lastTickElapsedMs = SystemClock.elapsedRealtime()
+            var elapsedAccumMs = 0L
             while (isActive) {
                 delay(1000L)
+                val nowElapsed = SystemClock.elapsedRealtime()
+                val dtMs = (nowElapsed - lastTickElapsedMs).coerceAtLeast(0L)
+                lastTickElapsedMs = nowElapsed
                 val cur = TelemetryStore.telemetry.value
                 if (cur.isRecording) {
-                    TelemetryStore.updateTelemetry { it.copy(elapsedSeconds = it.elapsedSeconds + 1L) }
+                    elapsedAccumMs += dtMs
+                    val wholeSec = elapsedAccumMs / 1000L
+                    if (wholeSec > 0L) {
+                        elapsedAccumMs -= wholeSec * 1000L
+                        TelemetryStore.updateTelemetry {
+                            if (it.isRecording) it.copy(elapsedSeconds = it.elapsedSeconds + wholeSec) else it
+                        }
+                    }
+                } else {
+                    elapsedAccumMs = 0L
                 }
                 if (!cur.isSimulating && cur.hasFix && lastCallbackElapsedMs > 0L) {
-                    val ageSec = (SystemClock.elapsedRealtime() - lastCallbackElapsedMs) / 1000L
-                    if (ageSec >= 15L) {
+                    val ageSec = (nowElapsed - lastCallbackElapsedMs) / 1000L
+                    if (ageSec >= 15L &&
+                        cur.gpsStatusLabel != "GPS OFF IN SETTINGS" &&
+                        cur.gpsStatusLabel != "TRACKING STOPPED"
+                    ) {
                         DiagnosticsLogger.logThrottled(
                             "gps_stale",
                             30_000L,
@@ -521,6 +544,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val cur = TelemetryStore.telemetry.value
         val next = !cur.isRecording
         if (next) {
+            userPausedRecording = false
+            lowSpeedGroundCount = 0
             val id = TelemetryStore.ensureActiveFlightId(cur.isSimulating)
             if (id > 0L) {
                 TelemetryStore.setRecordingState(true)
@@ -529,6 +554,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 DiagnosticsLogger.log("FLIGHT", "Recording start aborted: invalid flightId=$id")
             }
         } else {
+            userPausedRecording = true
             TelemetryStore.setRecordingState(false)
             TelemetryStore.flushPendingPoints()
             DiagnosticsLogger.log("FLIGHT", "Recording paused flightId=${cur.activeFlightId} pts=${cur.recordedPointCount}")
@@ -538,6 +564,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
     private fun resetSession() {
         DiagnosticsLogger.log("FLIGHT", "Session reset requested prevFlightId=${TelemetryStore.telemetry.value.activeFlightId}")
+        userPausedRecording = false
+        lowSpeedGroundCount = 0
         clearTrackingAnchors()
         TelemetryStore.resetCurrentSession()
         updateNotificationIfDue(force = true)
@@ -669,23 +697,25 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         isSim: Boolean
     ) {
         if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) return
+        if (!isSim && lastPosElapsedMs > 0L && fixElapsedMs < lastPosElapsedMs) return
         val cur = TelemetryStore.telemetry.value
         val nowWallElapsedMs = SystemClock.elapsedRealtime()
-        lastCallbackElapsedMs = nowWallElapsedMs
+        val safeAccM = if (accuracyM.isFinite() && accuracyM >= 0f) accuracyM else 9999f
+        val safeVertAccM = verticalAccuracyM?.takeIf { it.isFinite() && it >= 0f }
 
-        // Reject severely degraded cabin multipath fixes once locked (> 1200m),
-        // without touching lastPosElapsedMs or lastAltElapsedMs.
-        if (!isSim && cur.hasFix && accuracyM > 1200f) {
+        // Reject severely degraded cabin multipath fixes (> 1200m) including first fix,
+        // without updating lastCallbackElapsedMs, lastPosElapsedMs, or lastAltElapsedMs.
+        if (!isSim && safeAccM > 1200f) {
             DiagnosticsLogger.logThrottled(
                 "weak_fix",
                 10_000L,
                 "GPS_FILTER",
-                "Rejected degraded fix hAcc=${accuracyM.roundToInt()}m"
+                "Rejected degraded fix hAcc=${safeAccM.roundToInt()}m"
             )
             TelemetryStore.updateTelemetry {
                 it.copy(
-                    gpsAccuracyM = accuracyM,
-                    gpsStatusLabel = "WEAK GPS (±${accuracyM.roundToInt()}m)",
+                    gpsAccuracyM = safeAccM,
+                    gpsStatusLabel = "WEAK GPS (±${safeAccM.roundToInt()}m)",
                     lastFixEpochMs = System.currentTimeMillis()
                 )
             }
@@ -694,22 +724,24 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
         // Reject physically impossible horizontal multipath teleports (> 380 m/s ≈ 738 kts)
         // for ANY positive dt (no 180s loophole). Requires 5 tight-accuracy coherent fixes to resync,
-        // and never resyncs across impossible continental teleports (> 50 km beyond max aircraft reach).
+        // and never resyncs across impossible continental teleports (> 50 km beyond max aircraft reach)
+        // unless recovering from a coarse initial lock (> 200m).
         if (!isSim && !lastLat.isNaN() && lastPosElapsedMs > 0L) {
             val dtSecCheck = ((fixElapsedMs - lastPosElapsedMs) / 1000.0).coerceAtLeast(0.2)
             val jumpDistM = AviationMath.haversineMeters(lastLat, lastLon, lat, lon)
             val jumpSpeedMs = jumpDistM / dtSecCheck
-            val tolM = max(400.0, min(accuracyM * 2.0, 900.0))
+            val tolM = max(400.0, min(safeAccM * 2.0, 900.0))
             if (jumpSpeedMs > 380.0 && jumpDistM > tolM) {
                 val maxPlausibleReachM = max(50_000.0, 380.0 * dtSecCheck * 1.5)
-                val tightAcc = accuracyM <= 80f && (verticalAccuracyM == null || verticalAccuracyM <= 80f)
-                if (jumpDistM > maxPlausibleReachM || !tightAcc) {
+                val tightAcc = safeAccM <= 80f && (safeVertAccM == null || safeVertAccM <= 80f)
+                val allowDistanceResync = jumpDistM <= maxPlausibleReachM || lastAcceptedAccuracyM > 200f
+                if (!allowDistanceResync || !tightAcc) {
                     jumpCandidateCount = 0
                     DiagnosticsLogger.logThrottled(
                         "h_jump_drop",
                         5_000L,
                         "GPS_FILTER",
-                        "Rejected H-jump dist=${jumpDistM.roundToInt()}m spd=${jumpSpeedMs.roundToInt()}m/s dt=${"%.1f".format(dtSecCheck)}s hAcc=${accuracyM.roundToInt()}m vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                        "Rejected H-jump dist=${jumpDistM.roundToInt()}m spd=${jumpSpeedMs.roundToInt()}m/s dt=${String.format(Locale.US, "%.1f", dtSecCheck)}s hAcc=${safeAccM.roundToInt()}m vAcc=${safeVertAccM?.roundToInt() ?: -1}m"
                     )
                     return
                 }
@@ -730,7 +762,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                         "h_jump_cand",
                         5_000L,
                         "GPS_FILTER",
-                        "H-jump candidate $jumpCandidateCount/5 dist=${jumpDistM.roundToInt()}m spd=${jumpSpeedMs.roundToInt()}m/s hAcc=${accuracyM.roundToInt()}m"
+                        "H-jump candidate $jumpCandidateCount/5 dist=${jumpDistM.roundToInt()}m spd=${jumpSpeedMs.roundToInt()}m/s hAcc=${safeAccM.roundToInt()}m"
                     )
                     return
                 }
@@ -738,13 +770,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 // Keep lastAltM intact unless vertical accuracy is also tight (prevents 2D ghost flips).
                 DiagnosticsLogger.log(
                     "GPS_FILTER",
-                    "H-anchor resynced after 5 coherent fixes dist=${jumpDistM.roundToInt()}m hAcc=${accuracyM.roundToInt()}m vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                    "H-anchor resynced after 5 coherent fixes dist=${jumpDistM.roundToInt()}m hAcc=${safeAccM.roundToInt()}m vAcc=${safeVertAccM?.roundToInt() ?: -1}m"
                 )
                 jumpCandidateCount = 0
                 lastLat = Double.NaN
                 lastLon = Double.NaN
                 lastPosElapsedMs = 0L
-                if (verticalAccuracyM != null && verticalAccuracyM <= 60f) {
+                if (safeVertAccM != null && safeVertAccM <= 60f) {
                     lastAltM = Double.NaN
                     lastAltElapsedMs = 0L
                 }
@@ -752,6 +784,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 jumpCandidateCount = 0
             }
         }
+
+        lastCallbackElapsedMs = nowWallElapsedMs
 
         // Geoid undulation N (m): H_msl = h_wgs84 - N (prefer Android 14+ native MSL when available)
         val geoidN = AviationMath.geoidUndulationMeters(lat, lon, TelemetryStore.assets.egm96Grid)
@@ -767,11 +801,11 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             val dtSecAlt = ((fixElapsedMs - lastAltElapsedMs) / 1000.0).coerceAtLeast(0.5)
             val dAltM = abs(candidateMslAltM - lastAltM)
             val vertSpeedMs = dAltM / dtSecAlt
-            val poorVdop = verticalAccuracyM != null && verticalAccuracyM > 250f && dAltM > 150.0
+            val poorVdop = safeVertAccM != null && safeVertAccM > 250f && dAltM > 150.0
             val impossibleJump = vertSpeedMs > 120.0 && dAltM > 200.0
 
             if (poorVdop || impossibleJump) {
-                val tightVdop = verticalAccuracyM == null || verticalAccuracyM <= 60f
+                val tightVdop = safeVertAccM == null || safeVertAccM <= 60f
                 if (tightVdop) {
                     val coherentAlt = if (altCandidateCount > 0 && !altCandidateM.isNaN()) {
                         val candDt = ((fixElapsedMs - altCandidateTimeMs) / 1000.0).coerceAtLeast(0.5)
@@ -784,7 +818,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                     if (altCandidateCount >= 4) {
                         DiagnosticsLogger.log(
                             "GPS_FILTER",
-                            "V-anchor resynced after 4 tight-VDOP fixes dAlt=${dAltM.roundToInt()}m vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                            "V-anchor resynced after 4 tight-VDOP fixes dAlt=${dAltM.roundToInt()}m vAcc=${safeVertAccM?.roundToInt() ?: -1}m"
                         )
                         altCandidateCount = 0
                         altResynced = true
@@ -794,7 +828,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                             "v_jump_drop",
                             5_000L,
                             "GPS_FILTER",
-                            "Held altitude on V-spike cand=$altCandidateCount/4 dAlt=${dAltM.roundToInt()}m vSpd=${vertSpeedMs.roundToInt()}m/s vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                            "Held altitude on V-spike cand=$altCandidateCount/4 dAlt=${dAltM.roundToInt()}m vSpd=${vertSpeedMs.roundToInt()}m/s vAcc=${safeVertAccM?.roundToInt() ?: -1}m"
                         )
                         acceptNewAlt = false
                     }
@@ -804,7 +838,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                         "v_jump_drop",
                         5_000L,
                         "GPS_FILTER",
-                        "Held altitude on poor-VDOP V-spike dAlt=${dAltM.roundToInt()}m vSpd=${vertSpeedMs.roundToInt()}m/s vAcc=${verticalAccuracyM?.roundToInt() ?: -1}m"
+                        "Held altitude on poor-VDOP V-spike dAlt=${dAltM.roundToInt()}m vSpd=${vertSpeedMs.roundToInt()}m/s vAcc=${safeVertAccM?.roundToInt() ?: -1}m"
                     )
                     acceptNewAlt = false
                 }
@@ -830,13 +864,13 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 val distM = AviationMath.haversineMeters(lastLat, lastLon, lat, lon)
                 val impliedSpeed = distM / dtSec
                 if (impliedSpeed <= 380.0) {
-                    if (accuracyM <= 600f && distM > max(8.0, accuracyM * 0.5)) {
+                    if (safeAccM <= 600f && distM > max(8.0, safeAccM * 0.5)) {
                         deltaDistM = distM
                     }
                     if (computedSpeed == null) {
-                        computedSpeed = if (distM < max(5.0, accuracyM * 0.6)) 0.0 else impliedSpeed
+                        computedSpeed = if (distM < max(5.0, safeAccM * 0.6)) 0.0 else impliedSpeed
                     }
-                    if (computedBearing == null && distM > max(12.0, accuracyM * 0.5)) {
+                    if (computedBearing == null && distM > max(12.0, safeAccM * 0.5)) {
                         computedBearing = AviationMath.bearingDegrees(lastLat, lastLon, lat, lon)
                     }
                 }
@@ -857,6 +891,17 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val rawSpeed = computedSpeed ?: 0.0
         val smoothedSpeed = if (!lastLat.isNaN()) cur.groundSpeedMs * 0.3 + rawSpeed * 0.7 else rawSpeed
         val speedKts = smoothedSpeed * AviationMath.KTS_PER_MS
+
+        if (!isSim) {
+            if (speedKts < 40.0) {
+                lowSpeedGroundCount++
+                if (lowSpeedGroundCount >= 30) {
+                    userPausedRecording = false
+                }
+            } else {
+                lowSpeedGroundCount = 0
+            }
+        }
 
         // Slowly smoothed ground speed for stable ETA (prevents wild ETA jumps during climb/turbulence)
         val etaSpeed = when {
@@ -899,9 +944,9 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             }
         }
 
-        // Auto-start recording when airborne (> 75 kts) so passengers never lose a flight
+        // Auto-start recording when airborne (> 75 kts) unless user explicitly paused mid-flight
         var isRecording = cur.isRecording
-        if (!isRecording && !isSim && speedKts > 75.0) {
+        if (!isRecording && !isSim && !userPausedRecording && speedKts > 75.0) {
             val id = TelemetryStore.ensureActiveFlightId(false)
             if (id > 0L) {
                 TelemetryStore.setRecordingState(true)
@@ -929,7 +974,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             pressureHpa = lastPressureHpa,
             timestampMs = epochMs,
             hAccM = accuracyM.takeIf { it.isFinite() && it >= 0f },
-            vAccM = verticalAccuracyM?.takeIf { it.isFinite() && it >= 0f },
+            vAccM = safeVertAccM,
             satsUsed = satSnapshot.satellitesInUse,
             satsInView = satSnapshot.satellitesInView,
             flightPhase = phase.name,
@@ -950,6 +995,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         lastLat = lat
         lastLon = lon
         lastPosElapsedMs = fixElapsedMs
+        lastAcceptedAccuracyM = safeAccM
         if (hasNewAlt) {
             lastAltM = finalMslAltM
             lastAltElapsedMs = fixElapsedMs
@@ -957,8 +1003,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
         val statusLabel = when {
             isSim -> "SIMULATOR ACTIVE"
-            accuracyM > 400f -> "WEAK GPS (±${accuracyM.roundToInt()}m)"
-            else -> "GPS LOCKED (±${accuracyM.roundToInt()}m)"
+            safeAccM > 400f -> "WEAK GPS (±${safeAccM.roundToInt()}m)"
+            else -> "GPS LOCKED (±${safeAccM.roundToInt()}m)"
         }
 
         TelemetryStore.updateTelemetry {
@@ -975,7 +1021,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 hasAltitude = hasAltitude,
                 isRecording = isRecording,
                 gpsStatusLabel = statusLabel,
-                gpsAccuracyM = accuracyM,
+                gpsAccuracyM = safeAccM,
                 lastFixEpochMs = System.currentTimeMillis(),
                 lat = lat,
                 lon = lon,

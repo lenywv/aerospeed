@@ -6,7 +6,7 @@ enum class SpeedUnit(val label: String) {
     KTS("KTS"),
     KMH("KM/H"),
     MPH("MPH"),
-    MACH("GS MACH")
+    MACH("MACH")
 }
 
 enum class AltUnit(val label: String) {
@@ -151,6 +151,7 @@ data class TelemetryState(
     val hasFix: Boolean = false,
     val hasAltitude: Boolean = false,
     val isSimulating: Boolean = false,
+    val isTrackingActive: Boolean = false,
     val isRecording: Boolean = false,
     val gpsStatusLabel: String = "SEARCHING GPS",
     val gpsAccuracyM: Float = 0f,

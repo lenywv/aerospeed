@@ -1,9 +1,12 @@
 package com.aerospeed.flight.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,18 +44,24 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 @Composable
-fun CockpitScreen(telemetry: TelemetryState) {
+fun CockpitScreen(
+    telemetry: TelemetryState,
+    onOpenSatellites: () -> Unit = {},
+    onRequestLocationPermission: () -> Unit = {}
+) {
     val colors = LocalCockpitColors.current
     val context = LocalContext.current
 
     var pickingDeparture by remember { mutableStateOf(false) }
     var pickingArrival by remember { mutableStateOf(false) }
+    var confirmStopGps by remember { mutableStateOf(false) }
 
     val speedKts = telemetry.groundSpeedMs * AviationMath.KTS_PER_MS
     val (sos, oatC) = AviationMath.isaAtmosphere(if (telemetry.hasAltitude) telemetry.activeAltM else 0.0)
     val currentMach = telemetry.groundSpeedMs / sos
 
     // Compute route metrics
+    val hasAnyAirport = telemetry.depAirport != null || telemetry.arrAirport != null
     val hasRoute = telemetry.depAirport != null && telemetry.arrAirport != null
     val totalRouteM = if (hasRoute) {
         AviationMath.haversineMeters(
@@ -85,21 +94,24 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(10.dp))
                 .background(colors.surface)
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .clickable {
-                    if (telemetry.hasFix || telemetry.isSimulating) {
+                .border(1.dp, colors.border, RoundedCornerShape(10.dp)),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp)
+                    .clickable(enabled = telemetry.hasFix || telemetry.isSimulating) {
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(
                             ClipData.newPlainText("GPS", String.format(Locale.US, "%.5f, %.5f", telemetry.lat, telemetry.lon))
                         )
                         Toast.makeText(context, "Coordinates copied", Toast.LENGTH_SHORT).show()
                     }
-                }
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Icon(
                     Icons.Default.MyLocation,
                     contentDescription = null,
@@ -125,14 +137,45 @@ fun CockpitScreen(telemetry: TelemetryState) {
                     text = placeText,
                     style = monoStyle(11.sp, FontWeight.Bold, colors.textPrimary),
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
+                if (telemetry.hasFix || telemetry.isSimulating) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        Icons.Default.ContentCopy,
+                        contentDescription = "Copy coordinates",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "${telemetry.satellitesInUse}/${telemetry.satellitesInView} SAT",
-                style = monoStyle(10.sp, FontWeight.Bold, if (telemetry.satellitesInUse >= 4) colors.green else colors.amber)
-            )
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
+                    .clickable(onClick = onOpenSatellites)
+                    .padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.bg)
+                        .border(
+                            1.dp,
+                            (if (telemetry.satellitesInUse >= 4) colors.green else colors.amber).copy(alpha = 0.45f),
+                            RoundedCornerShape(6.dp)
+                        )
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "${telemetry.satellitesInUse}/${telemetry.satellitesInView} SAT",
+                        style = monoStyle(10.sp, FontWeight.Bold, if (telemetry.satellitesInUse >= 4) colors.green else colors.amber),
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         }
 
         // 2. Primary Speed Card
@@ -154,10 +197,12 @@ fun CockpitScreen(telemetry: TelemetryState) {
                         val active = telemetry.speedUnit == u
                         Box(
                             modifier = Modifier
+                                .heightIn(min = 32.dp)
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(if (active) colors.accent else Color.Transparent)
                                 .clickable { TelemetryStore.setSpeedUnit(u) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = u.label,
@@ -242,25 +287,11 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = if (telemetry.useMslCorrection) "ALTITUDE (MSL)" else "ALTITUDE (WGS84)",
-                        style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
-                        letterSpacing = 1.sp
-                    )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(colors.accentSoft)
-                            .clickable { TelemetryStore.toggleMslCorrection() }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(
-                            text = if (telemetry.useMslCorrection) "${telemetry.altSourceLabel} ON" else "RAW GPS",
-                            style = monoStyle(9.sp, FontWeight.Bold, colors.accent)
-                        )
-                    }
-                }
+                Text(
+                    text = if (telemetry.useMslCorrection) "ALTITUDE (MSL)" else "ALTITUDE (WGS84)",
+                    style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                    letterSpacing = 1.sp
+                )
 
                 Row(
                     modifier = Modifier
@@ -273,10 +304,12 @@ fun CockpitScreen(telemetry: TelemetryState) {
                         val active = telemetry.altUnit == u
                         Box(
                             modifier = Modifier
+                                .heightIn(min = 32.dp)
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(if (active) colors.accent else Color.Transparent)
                                 .clickable { TelemetryStore.setAltUnit(u) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = u.label,
@@ -315,8 +348,10 @@ fun CockpitScreen(telemetry: TelemetryState) {
 
                 // VSI pill
                 val vsi = telemetry.vsiFpm.roundToInt()
+                val showVsiUnit = telemetry.hasAltitude && abs(vsi) >= 100
                 val (vsiColor, vsiPrefix) = when {
-                    !telemetry.hasAltitude || abs(vsi) < 100 -> colors.textMuted to "LEVEL"
+                    !telemetry.hasAltitude -> colors.textMuted to "---"
+                    abs(vsi) < 100 -> colors.textMuted to "LEVEL"
                     vsi > 0 -> colors.green to "▲ +$vsi"
                     else -> colors.red to "▼ $vsi"
                 }
@@ -329,7 +364,9 @@ fun CockpitScreen(telemetry: TelemetryState) {
                 ) {
                     Column(horizontalAlignment = Alignment.End) {
                         Text(vsiPrefix, style = monoStyle(13.sp, FontWeight.ExtraBold, vsiColor))
-                        Text("FT / MIN", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
+                        if (showVsiUnit) {
+                            Text("FT / MIN", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
+                        }
                     }
                 }
             }
@@ -341,7 +378,7 @@ fun CockpitScreen(telemetry: TelemetryState) {
             val (maxAltVal, maxAltUnit) = AviationMath.formatAltitude(telemetry.maxAltM, telemetry.altUnit, telemetry.hasMaxAlt)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                 SubMetric("MAX ALT", if (maxAltUnit.isEmpty()) maxAltVal else "$maxAltVal $maxAltUnit")
-                SubMetric("ISA OAT", if (telemetry.hasAltitude) "${oatC.roundToInt()}°C" else "---")
+                SubMetric("OUTSIDE TEMP", if (telemetry.hasAltitude) "${oatC.roundToInt()}°C" else "---")
                 SubMetric(
                     "GEOID CORR",
                     if (telemetry.hasFix) String.format(Locale.US, "%+.0f FT", -telemetry.geoidOffsetM * AviationMath.FT_PER_M) else "---"
@@ -349,7 +386,211 @@ fun CockpitScreen(telemetry: TelemetryState) {
             }
         }
 
-        // 4. HSI Compass + Cabin Barometer & G-Force Row
+        // 4. Primary Control Bar (elevated above the fold)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_TOGGLE_RECORD) },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (telemetry.isRecording) colors.red.copy(alpha = 0.22f) else colors.accentSoft,
+                    contentColor = if (telemetry.isRecording) colors.red else colors.accent
+                ),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) {
+                Icon(
+                    if (telemetry.isRecording) Icons.Default.Pause else Icons.Default.FiberManualRecord,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = if (telemetry.isRecording) "PAUSE" else "RECORD",
+                    style = monoStyle(11.sp, FontWeight.ExtraBold),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Button(
+                onClick = {
+                    if (telemetry.isTrackingActive) {
+                        if (telemetry.isRecording) {
+                            confirmStopGps = true
+                        } else {
+                            FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_STOP_SERVICE)
+                            Toast.makeText(context, "GPS tracking stopped", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        val hasFine = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasFine) {
+                            FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_START_TRACKING)
+                        } else {
+                            onRequestLocationPermission()
+                        }
+                    }
+                },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (telemetry.isTrackingActive) colors.red.copy(alpha = 0.16f) else colors.green.copy(alpha = 0.18f),
+                    contentColor = if (telemetry.isTrackingActive) colors.red else colors.green
+                ),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) {
+                Icon(
+                    if (telemetry.isTrackingActive) Icons.Default.PowerSettingsNew else Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = if (telemetry.isTrackingActive) "STOP GPS" else "START GPS",
+                    style = monoStyle(11.sp, FontWeight.ExtraBold),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Button(
+                onClick = { TelemetryStore.setHudOpen(true) },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.surfaceAlt,
+                    contentColor = colors.textPrimary
+                ),
+                contentPadding = PaddingValues(horizontal = 8.dp)
+            ) {
+                Icon(Icons.Default.Flip, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "HUD",
+                    style = monoStyle(11.sp, FontWeight.ExtraBold),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // 5. Route & Real-Clock Offline ETA Card (elevated above Compass/Barometer)
+        CockpitCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("FLIGHT ROUTE & ETA", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (hasRoute) {
+                        Text(
+                            text = "${(routePct * 100).roundToInt()}% COMPLETE",
+                            style = monoStyle(10.sp, FontWeight.ExtraBold, colors.green)
+                        )
+                    }
+                    if (hasAnyAirport) {
+                        TextButton(
+                            onClick = { TelemetryStore.setRoute(null, null) },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                            modifier = Modifier.heightIn(min = 28.dp)
+                        ) {
+                            Text("CLEAR", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted))
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                AirportChip(
+                    label = "FROM",
+                    airport = telemetry.depAirport,
+                    modifier = Modifier.weight(1f),
+                    onClick = { pickingDeparture = true }
+                )
+                IconButton(
+                    onClick = { TelemetryStore.swapRoute() },
+                    enabled = hasAnyAirport,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.bg)
+                        .border(1.dp, if (hasAnyAirport) colors.border else colors.border.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+                ) {
+                    Icon(
+                        Icons.Default.SwapHoriz,
+                        contentDescription = "Swap airports",
+                        tint = if (hasAnyAirport) colors.accent else colors.textMuted.copy(alpha = 0.4f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                AirportChip(
+                    label = "TO",
+                    airport = telemetry.arrAirport,
+                    modifier = Modifier.weight(1f),
+                    onClick = { pickingArrival = true }
+                )
+            }
+
+            if (hasRoute) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(colors.bg)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(routePct.toFloat())
+                            .background(Brush.horizontalGradient(listOf(colors.accent, colors.green)))
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                val nowMs by produceState(initialValue = System.currentTimeMillis()) {
+                    while (true) {
+                        delay(15_000L)
+                        value = System.currentTimeMillis()
+                    }
+                }
+                val etaSpeed = max(telemetry.smoothedEtaSpeedMs, if (speedKts > 60.0) telemetry.groundSpeedMs else 0.0)
+                val remSec = if (etaSpeed > 25.0) (remRouteM / etaSpeed).toLong() else -1L
+                val timeLeftStr = if (remSec >= 0) AviationMath.formatRemainingHm(remSec) else "--:--"
+                val arrivalClock = if (remSec >= 0) {
+                    val etaEpoch = nowMs + remSec * 1000L
+                    val arr = telemetry.arrAirport!!
+                    "${AviationMath.formatClockForZone(etaEpoch, arr.tzId, arr.tzOffsetMin)} ${arr.code}"
+                } else "--:--"
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    SubMetric("REMAINING", "${(remRouteM / AviationMath.METERS_PER_NM).roundToInt()} NM")
+                    SubMetric("TIME LEFT", timeLeftStr)
+                    SubMetric("LOCAL ETA", arrivalClock)
+                }
+            }
+        }
+
+        // 6. HSI Compass + Cabin Barometer & G-Force Row
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -411,102 +652,19 @@ fun CockpitScreen(telemetry: TelemetryState) {
                                 text = AviationMath.formatDurationHms(telemetry.elapsedSeconds),
                                 style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted)
                             )
+                            if (!telemetry.isRecording && telemetry.recordedPointCount == 0) {
+                                Text(
+                                    text = "NOT RECORDING",
+                                    style = monoStyle(8.sp, FontWeight.Bold, colors.amber)
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 5. Route & Real-Clock Offline ETA Card
-        CockpitCard {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("FLIGHT ROUTE & ETA", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
-                if (hasRoute) {
-                    Text(
-                        text = "${(routePct * 100).roundToInt()}% COMPLETE",
-                        style = monoStyle(10.sp, FontWeight.ExtraBold, colors.green)
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                AirportChip(
-                    label = "FROM",
-                    airport = telemetry.depAirport,
-                    modifier = Modifier.weight(1f),
-                    onClick = { pickingDeparture = true }
-                )
-                IconButton(
-                    onClick = { TelemetryStore.swapRoute() },
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(colors.bg)
-                        .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-                ) {
-                    Icon(Icons.Default.SwapHoriz, contentDescription = "Swap", tint = colors.accent, modifier = Modifier.size(20.dp))
-                }
-                AirportChip(
-                    label = "TO",
-                    airport = telemetry.arrAirport,
-                    modifier = Modifier.weight(1f),
-                    onClick = { pickingArrival = true }
-                )
-            }
-
-            if (hasRoute) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(colors.bg)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(routePct.toFloat())
-                            .background(Brush.horizontalGradient(listOf(colors.accent, colors.green)))
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                val nowMs by produceState(initialValue = System.currentTimeMillis()) {
-                    while (true) {
-                        delay(15_000L)
-                        value = System.currentTimeMillis()
-                    }
-                }
-                val etaSpeed = max(telemetry.smoothedEtaSpeedMs, if (speedKts > 60.0) telemetry.groundSpeedMs else 0.0)
-                val remSec = if (etaSpeed > 25.0) (remRouteM / etaSpeed).toLong() else -1L
-                val timeLeftStr = if (remSec >= 0) AviationMath.formatRemainingHm(remSec) else "--:--"
-                val arrivalClock = if (remSec >= 0) {
-                    val etaEpoch = nowMs + remSec * 1000L
-                    val arr = telemetry.arrAirport!!
-                    "${AviationMath.formatClockForZone(etaEpoch, arr.tzId, arr.tzOffsetMin)} ${arr.code}"
-                } else "--:--"
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    SubMetric("REMAINING", "${(remRouteM / AviationMath.METERS_PER_NM).roundToInt()} NM")
-                    SubMetric("TIME LEFT", timeLeftStr)
-                    SubMetric("LOCAL ETA", arrivalClock)
-                }
-            }
-        }
-
-        // 6. Flight Profile Sparkline
+        // 7. Flight Profile Sparkline
         CockpitCard {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -534,91 +692,31 @@ fun CockpitScreen(telemetry: TelemetryState) {
             }
         }
 
-        // 7. Quick Cockpit Actions
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = { FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_TOGGLE_RECORD) },
-                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (telemetry.isRecording) colors.red.copy(alpha = 0.22f) else colors.accentSoft,
-                    contentColor = if (telemetry.isRecording) colors.red else colors.accent
-                ),
-                contentPadding = PaddingValues(horizontal = 8.dp)
-            ) {
-                Icon(
-                    if (telemetry.isRecording) Icons.Default.Pause else Icons.Default.FiberManualRecord,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = if (telemetry.isRecording) "PAUSE" else "RECORD",
-                    style = monoStyle(11.sp, FontWeight.ExtraBold),
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Button(
-                onClick = { TelemetryStore.setHudOpen(true) },
-                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = colors.surfaceAlt,
-                    contentColor = colors.textPrimary
-                ),
-                contentPadding = PaddingValues(horizontal = 8.dp)
-            ) {
-                Icon(Icons.Default.Flip, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "WINDOW HUD",
-                    style = monoStyle(11.sp, FontWeight.ExtraBold),
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-
-            Button(
-                onClick = {
-                    val act = if (telemetry.isSimulating) {
-                        FlightTrackingService.ACTION_STOP_SIM
-                    } else {
-                        FlightTrackingService.ACTION_START_SIM
-                    }
-                    FlightTrackingService.sendAction(context, act)
-                },
-                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (telemetry.isSimulating) colors.red.copy(alpha = 0.2f) else colors.amber.copy(alpha = 0.16f),
-                    contentColor = if (telemetry.isSimulating) colors.red else colors.amber
-                ),
-                contentPadding = PaddingValues(horizontal = 8.dp)
-            ) {
-                Icon(
-                    if (telemetry.isSimulating) Icons.Default.Stop else Icons.Default.PlayArrow,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = if (telemetry.isSimulating) "STOP SIM" else "DEMO SIM",
-                    style = monoStyle(11.sp, FontWeight.ExtraBold),
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
         Spacer(modifier = Modifier.height(6.dp))
+    }
+
+    if (confirmStopGps) {
+        AlertDialog(
+            onDismissRequest = { confirmStopGps = false },
+            containerColor = colors.surface,
+            title = { Text("Stop GPS & save active flight?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    "Your recorded track points will be saved to the Flight Logbook before GPS tracking stops.",
+                    color = colors.textMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStopGps = false
+                    FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_STOP_SERVICE)
+                    Toast.makeText(context, "GPS tracking stopped", Toast.LENGTH_SHORT).show()
+                }) { Text("STOP GPS", color = colors.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStopGps = false }) { Text("CANCEL", color = colors.textMuted) }
+            }
+        )
     }
 
     if (pickingDeparture) {
@@ -757,9 +855,13 @@ private fun CabinBarometerCard(altUnit: AltUnit) {
 @Composable
 private fun GForceMetric() {
     val colors = LocalCockpitColors.current
+    val context = LocalContext.current
     val sensors by TelemetryStore.sensors.collectAsState()
     Column(
-        modifier = Modifier.clickable { TelemetryStore.resetGPeaks() }
+        modifier = Modifier.clickable {
+            TelemetryStore.resetGPeaks()
+            Toast.makeText(context, "G-force peaks reset", Toast.LENGTH_SHORT).show()
+        }
     ) {
         Text("G-FORCE", style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
         Text(
@@ -771,8 +873,10 @@ private fun GForceMetric() {
             )
         )
         Text(
-            text = String.format(Locale.US, "%.2f/%.2f", sensors.gMin, sensors.gMax),
-            style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
+            text = String.format(Locale.US, "MIN/MAX %.2f/%.2f", sensors.gMin, sensors.gMax),
+            style = monoStyle(8.sp, FontWeight.Normal, colors.textMuted),
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

@@ -1,8 +1,11 @@
 package com.aerospeed.flight.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +15,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -52,10 +56,22 @@ import kotlin.math.sin
  * across GPS, Galileo, GLONASS, BeiDou, and NavIC (IRNSS).
  */
 @Composable
-fun SatellitesScreen(telemetry: TelemetryState) {
+fun SatellitesScreen(
+    telemetry: TelemetryState,
+    onRequestLocationPermission: () -> Unit = {}
+) {
     val colors = LocalCockpitColors.current
     val context = LocalContext.current
     val isNightRed = telemetry.cockpitTheme == CockpitTheme.NIGHT_RED
+
+    val isActivelySearching = telemetry.isTrackingActive &&
+        !telemetry.hasFix &&
+        !telemetry.isSimulating &&
+        telemetry.gpsStatusLabel !in setOf(
+            "GPS OFF IN SETTINGS",
+            "PRECISE LOCATION NEEDED",
+            "NO GPS HARDWARE"
+        )
 
     val lblPaint = remember {
         Paint().apply {
@@ -75,8 +91,8 @@ fun SatellitesScreen(telemetry: TelemetryState) {
     }
 
     var waitSec by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(!telemetry.hasFix && !telemetry.isSimulating, telemetry.searchStartEpochMs) {
-        if (!telemetry.hasFix && !telemetry.isSimulating) {
+    LaunchedEffect(isActivelySearching, telemetry.searchStartEpochMs) {
+        if (isActivelySearching) {
             while (true) {
                 waitSec = ((System.currentTimeMillis() - telemetry.searchStartEpochMs) / 1000L).coerceAtLeast(0L)
                 delay(1000L)
@@ -117,18 +133,38 @@ fun SatellitesScreen(telemetry: TelemetryState) {
                     )
                     Button(
                         onClick = {
-                            FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_RESTART_GPS)
-                            Toast.makeText(context, "Restarting GPS search...", Toast.LENGTH_SHORT).show()
+                            if (telemetry.isTrackingActive) {
+                                FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_RESTART_GPS)
+                                Toast.makeText(context, "Restarting GPS search...", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val hasFine = ContextCompat.checkSelfPermission(
+                                    context, Manifest.permission.ACCESS_FINE_LOCATION
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasFine) {
+                                    FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_START_TRACKING)
+                                    Toast.makeText(context, "Starting GPS tracking...", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    onRequestLocationPermission()
+                                }
+                            }
                         },
+                        modifier = Modifier.heightIn(min = 44.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = colors.accentSoft,
                             contentColor = colors.accent
                         ),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Icon(
+                            if (telemetry.isTrackingActive) Icons.Default.Refresh else Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("RESTART GPS", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                        Text(
+                            if (telemetry.isTrackingActive) "RESTART GPS" else "START GPS",
+                            style = monoStyle(10.sp, FontWeight.ExtraBold)
+                        )
                     }
                 }
             }
@@ -206,28 +242,41 @@ fun SatellitesScreen(telemetry: TelemetryState) {
             }
 
             Spacer(modifier = Modifier.height(6.dp))
-            // Constellation Legend
-            Row(
+            // Constellation Legend (2 balanced rows so nothing clips on narrow phones)
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 listOf(
-                    Constellation.GPS,
-                    Constellation.GALILEO,
-                    Constellation.GLONASS,
-                    Constellation.BEIDOU,
-                    Constellation.NAVIC
-                ).forEach { c ->
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(constellationColor(c, isNightRed)))
-                        Text(c.shortCode, style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
+                    listOf(Constellation.GPS, Constellation.GALILEO, Constellation.GLONASS, Constellation.BEIDOU),
+                    listOf(Constellation.NAVIC, Constellation.QZSS, Constellation.SBAS)
+                ).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        rowItems.forEach { c ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(constellationColor(c, isNightRed))
+                                )
+                                Text(c.shortCode, style = monoStyle(9.sp, FontWeight.Bold, colors.textMuted))
+                            }
+                        }
                     }
                 }
             }
         }
 
         // Window-Seat Cold-Start Coach
-        if (!telemetry.hasFix && !telemetry.isSimulating) {
+        if (isActivelySearching) {
             CockpitCard {
                 Text("IN-FLIGHT GPS ACQUISITION COACH", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber))
                 Spacer(modifier = Modifier.height(4.dp))
@@ -243,16 +292,33 @@ fun SatellitesScreen(telemetry: TelemetryState) {
 
         // C/N0 Signal Bars
         CockpitCard {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "SIGNAL STRENGTH (C/N0 dB-Hz)",
+                    style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
+                    letterSpacing = 1.sp
+                )
+                if (telemetry.satellites.size > 18) {
+                    Text(
+                        "TOP 18 OF ${telemetry.satellites.size}",
+                        style = monoStyle(9.sp, FontWeight.ExtraBold, colors.accent)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
-                "SIGNAL STRENGTH (C/N0 dB-Hz)",
-                style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted),
-                letterSpacing = 1.sp
+                "dB-Hz: ≥25 good • FIX: used • TRK: tracked",
+                style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted)
             )
             Spacer(modifier = Modifier.height(8.dp))
 
             if (telemetry.satellites.isEmpty()) {
                 Text(
-                    "No GNSS satellites reported yet. Move near a window or run Demo Simulator from Cockpit.",
+                    "No GNSS satellites reported yet. Move near a window or run Demo Simulator from Settings & Tools (⚙).",
                     fontSize = 12.sp,
                     color = colors.textMuted
                 )

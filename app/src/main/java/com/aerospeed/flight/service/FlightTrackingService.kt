@@ -48,6 +48,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         const val NOTIF_ID = 3001
 
         const val ACTION_START = "com.aerospeed.action.START"
+        const val ACTION_START_TRACKING = "com.aerospeed.action.START_TRACKING"
         const val ACTION_UI_FOREGROUND = "com.aerospeed.action.UI_FOREGROUND"
         const val ACTION_UI_BACKGROUND = "com.aerospeed.action.UI_BACKGROUND"
         const val ACTION_RESTART_GPS = "com.aerospeed.action.RESTART_GPS"
@@ -66,7 +67,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         fun sendAction(context: Context, action: String) {
             if (action == ACTION_STOP_SERVICE && !isServiceRunning) {
                 TelemetryStore.userStoppedService = true
-                TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "TRACKING STOPPED") }
+                TelemetryStore.updateTelemetry {
+                    it.copy(
+                        isTrackingActive = false,
+                        gpsStatusLabel = "TRACKING STOPPED"
+                    )
+                }
                 return
             }
             if ((action == ACTION_UI_FOREGROUND ||
@@ -289,7 +295,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             return stickyMode()
         }
 
-        if (action == ACTION_RESTART_GPS || action == ACTION_TOGGLE_RECORD || action == ACTION_START_SIM) {
+        if (action == ACTION_START_TRACKING || action == ACTION_RESTART_GPS || action == ACTION_TOGGLE_RECORD || action == ACTION_START_SIM) {
             TelemetryStore.userStoppedService = false
         }
         if (action == ACTION_START && TelemetryStore.userStoppedService) {
@@ -303,7 +309,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
         ensureRuntimeStarted()
         when (action) {
-            ACTION_START -> {
+            ACTION_START, ACTION_START_TRACKING -> {
                 if (TelemetryStore.isUiInForeground) {
                     cancelIdleBgStop()
                     registerAccelSensor()
@@ -389,7 +395,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         TelemetryStore.setRecordingState(false)
         TelemetryStore.updateTelemetry {
             it.copy(
+                isTrackingActive = false,
+                hasFix = false,
+                hasAltitude = false,
                 isSimulating = false,
+                groundSpeedMs = 0.0,
+                vsiFpm = 0.0,
+                flightPhase = FlightPhase.STANDBY,
+                satellites = emptyList(),
+                satellitesInUse = 0,
+                satellitesInView = 0,
                 gpsStatusLabel = if (reason == "permission_revoked") "PRECISE LOCATION NEEDED" else "TRACKING STOPPED"
             )
         }
@@ -410,6 +425,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         serviceScope.cancel()
         unregisterSensors()
         stopGpsAndGnss()
+        TelemetryStore.updateTelemetry { it.copy(isTrackingActive = false) }
         TelemetryStore.flushPendingPointsBlocking()
         super.onDestroy()
     }
@@ -472,6 +488,16 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val toggleRecIntent = Intent(this, FlightTrackingService::class.java).apply {
+            action = ACTION_TOGGLE_RECORD
+        }
+        val toggleRecPending = PendingIntent.getService(
+            this,
+            2,
+            toggleRecIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val toggleRecLabel = if (TelemetryStore.telemetry.value.isRecording) "Pause" else "Record"
         val stopIntent = Intent(this, FlightTrackingService::class.java).apply {
             action = ACTION_STOP_SERVICE
         }
@@ -488,6 +514,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pending)
+            .addAction(0, toggleRecLabel, toggleRecPending)
             .addAction(0, "Stop Tracking", stopPending)
             .build()
     }
@@ -501,11 +528,17 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         val text = if (t.hasFix || t.isSimulating) {
             val spd = AviationMath.formatSpeed(t.groundSpeedMs, t.speedUnit, t.activeAltM)
             val (altStr, altU) = AviationMath.formatAltitude(t.activeAltM, t.altUnit, t.hasAltitude)
+            val altDisplay = if (altU.isEmpty()) altStr else "$altStr $altU"
             val rec = if (t.isRecording) "● REC • " else ""
             val sim = if (t.isSimulating) "[SIM] " else ""
-            "$sim$rec$spd ${t.speedUnit.label} • $altStr $altU • ${t.flightPhase.label}"
+            "$sim$rec$spd ${t.speedUnit.label} • $altDisplay • ${t.flightPhase.label}"
         } else {
-            "Searching satellites (${t.satellitesInUse}/${t.satellitesInView} sats)"
+            when (t.gpsStatusLabel) {
+                "GPS OFF IN SETTINGS" -> "GPS off in system settings"
+                "PRECISE LOCATION NEEDED" -> "Location permission needed"
+                "NO GPS HARDWARE" -> "No GPS hardware"
+                else -> "Searching satellites (${t.satellitesInUse}/${t.satellitesInView} sats)"
+            }
         }
         if (!foregroundActive) return
         runCatching {
@@ -602,7 +635,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasFine) {
             DiagnosticsLogger.logThrottled("gps_no_fine", 30_000L, "GPS", "startGpsAndGnss aborted: ACCESS_FINE_LOCATION not granted")
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "PRECISE LOCATION NEEDED") }
+            TelemetryStore.updateTelemetry {
+                it.copy(
+                    isTrackingActive = false,
+                    gpsStatusLabel = "PRECISE LOCATION NEEDED"
+                )
+            }
             return
         }
 
@@ -612,7 +650,12 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
 
         if (!hasGpsProvider) {
             DiagnosticsLogger.log("GPS", "NO GPS HARDWARE reported by LocationManager")
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "NO GPS HARDWARE") }
+            TelemetryStore.updateTelemetry {
+                it.copy(
+                    isTrackingActive = false,
+                    gpsStatusLabel = "NO GPS HARDWARE"
+                )
+            }
             return
         }
 
@@ -682,20 +725,35 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
                 DiagnosticsLogger.log("GPS", "Started GPS+GNSS listeners gpsEnabled=$gpsEnabled gnss=$gnssRegistered")
             }
             val cur = TelemetryStore.telemetry.value
-            if (!wasRegistered || (!cur.hasFix && !cur.isSimulating)) {
+            if (!wasRegistered || (!cur.hasFix && !cur.isSimulating) || !cur.isTrackingActive) {
                 TelemetryStore.updateTelemetry {
                     it.copy(
-                        gpsStatusLabel = if (gpsEnabled) "SEARCHING SATELLITES" else "GPS OFF IN SETTINGS",
+                        isTrackingActive = true,
+                        gpsStatusLabel = if (!wasRegistered || (!it.hasFix && !it.isSimulating)) {
+                            if (gpsEnabled) "SEARCHING SATELLITES" else "GPS OFF IN SETTINGS"
+                        } else {
+                            it.gpsStatusLabel
+                        },
                         searchStartEpochMs = if (!wasRegistered) System.currentTimeMillis() else it.searchStartEpochMs
                     )
                 }
             }
         } catch (e: SecurityException) {
             DiagnosticsLogger.log("GPS", "SecurityException starting GPS: ${e.message}")
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "LOCATION DENIED") }
+            TelemetryStore.updateTelemetry {
+                it.copy(
+                    isTrackingActive = false,
+                    gpsStatusLabel = "LOCATION DENIED"
+                )
+            }
         } catch (e: Exception) {
             DiagnosticsLogger.log("GPS", "Error starting GPS: ${e::class.java.simpleName}: ${e.message}")
-            TelemetryStore.updateTelemetry { it.copy(gpsStatusLabel = "GPS INIT ERROR") }
+            TelemetryStore.updateTelemetry {
+                it.copy(
+                    isTrackingActive = false,
+                    gpsStatusLabel = "GPS INIT ERROR"
+                )
+            }
         }
     }
 
@@ -1474,6 +1532,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             TelemetryStore.updateTelemetry {
                 it.copy(
                     isSimulating = false,
+                    isTrackingActive = locationUpdatesRegistered,
                     hasFix = false,
                     hasAltitude = false,
                     groundSpeedMs = 0.0,

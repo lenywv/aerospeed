@@ -95,6 +95,8 @@ fun MapScreen(telemetry: TelemetryState) {
     val uiState by TelemetryStore.mapUiState.collectAsState()
 
     var showDownloadSheet by remember { mutableStateOf(false) }
+    var confirmClearHdPack by remember { mutableStateOf(false) }
+    var confirmClearTiles by remember { mutableStateOf(false) }
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
 
     val layerMode = uiState.layerMode
@@ -709,7 +711,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         }
                         if (mapStatus.hasHdVectorPack) {
                             OutlinedButton(
-                                onClick = { TelemetryStore.maps.clearHdVectorPackAsync() },
+                                onClick = { confirmClearHdPack = true },
                                 enabled = !mapStatus.isDownloading
                             ) {
                                 Text("CLEAR", style = monoStyle(11.sp, FontWeight.Bold, colors.red))
@@ -774,11 +776,11 @@ fun MapScreen(telemetry: TelemetryState) {
                         }
                         if (mapStatus.cachedTileCount > 0) {
                             OutlinedButton(
-                                onClick = { TelemetryStore.maps.clearTileCacheAsync() },
+                                onClick = { confirmClearTiles = true },
                                 enabled = !mapStatus.isDownloading,
                                 contentPadding = PaddingValues(horizontal = 10.dp)
                             ) {
-                                Text("CLR", style = monoStyle(10.sp, FontWeight.Bold, colors.red))
+                                Text("CLEAR", style = monoStyle(10.sp, FontWeight.Bold, colors.red))
                             }
                         }
                     }
@@ -804,7 +806,13 @@ fun MapScreen(telemetry: TelemetryState) {
                         )
                     }
                 } else if (mapStatus.lastMessage.isNotBlank()) {
-                    Text(mapStatus.lastMessage, style = monoStyle(11.sp, FontWeight.Bold, colors.green))
+                    val msgLower = mapStatus.lastMessage.lowercase(Locale.US)
+                    val msgColor = when {
+                        msgLower.contains("failed") || msgLower.contains("error") -> colors.red
+                        msgLower.contains("cancel") || msgLower.contains("rate-limit") || msgLower.contains("cleared") -> colors.amber
+                        else -> colors.green
+                    }
+                    Text(mapStatus.lastMessage, style = monoStyle(11.sp, FontWeight.Bold, msgColor))
                 }
 
                 Text(
@@ -814,6 +822,52 @@ fun MapScreen(telemetry: TelemetryState) {
                 )
             }
         }
+    }
+
+    if (confirmClearHdPack) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHdPack = false },
+            containerColor = colors.surface,
+            title = { Text("Clear HD World Map?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    "Remove the downloaded 50m HD vector pack and fall back to the built-in 110m base map?",
+                    color = colors.textMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearHdPack = false
+                    TelemetryStore.maps.clearHdVectorPackAsync()
+                }) { Text("CLEAR", color = colors.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHdPack = false }) { Text("CANCEL", color = colors.textMuted) }
+            }
+        )
+    }
+
+    if (confirmClearTiles) {
+        AlertDialog(
+            onDismissRequest = { confirmClearTiles = false },
+            containerColor = colors.surface,
+            title = { Text("Clear Cached Map Tiles?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    "Permanently delete all ${mapStatus.cachedTileCount} cached offline Dark and Satellite map tiles?",
+                    color = colors.textMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearTiles = false
+                    TelemetryStore.maps.clearTileCacheAsync()
+                }) { Text("CLEAR", color = colors.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearTiles = false }) { Text("CANCEL", color = colors.textMuted) }
+            }
+        )
     }
 }
 

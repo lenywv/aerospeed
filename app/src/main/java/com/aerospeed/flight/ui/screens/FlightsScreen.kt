@@ -1,8 +1,11 @@
 package com.aerospeed.flight.ui.screens
 
+import android.Manifest
 import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -24,7 +27,6 @@ import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.AviationMath
 import com.aerospeed.flight.data.FlightRecord
 import com.aerospeed.flight.data.TelemetryState
-import com.aerospeed.flight.service.DiagnosticsLogger
 import com.aerospeed.flight.service.FlightTrackingService
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
@@ -38,48 +40,21 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 @Composable
-fun FlightsScreen(telemetry: TelemetryState) {
+fun FlightsScreen(
+    telemetry: TelemetryState,
+    onRequestLocationPermission: () -> Unit = {}
+) {
     val colors = LocalCockpitColors.current
     val context = LocalContext.current
     val savedFlights by TelemetryStore.savedFlights.collectAsState()
     val scope = rememberCoroutineScope()
 
     var confirmReset by remember { mutableStateOf(false) }
+    var confirmStopGps by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<FlightRecord?>(null) }
-    var debugLogBytes by remember { mutableLongStateOf(0L) }
     var exportingFlightId by remember { mutableStateOf<Long?>(null) }
 
-    LaunchedEffect(Unit) {
-        debugLogBytes = withContext(Dispatchers.IO) { DiagnosticsLogger.getLogSizeBytes() }
-    }
-
     val dateFmt = remember { SimpleDateFormat("dd MMM yyyy • HH:mm", Locale.getDefault()) }
-
-    fun shareDebugLog() {
-        scope.launch {
-            val (uri, sizeBytes) = withContext(Dispatchers.IO) {
-                val exported = runCatching { DiagnosticsLogger.exportLogSnapshotUri(context) }.getOrNull()
-                exported to DiagnosticsLogger.getLogSizeBytes()
-            }
-            debugLogBytes = sizeBytes
-            if (uri == null) {
-                Toast.makeText(context, "Unable to export debug log.", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "AeroSpeed Debug Log")
-                clipData = ClipData.newRawUri("AeroSpeed Debug Log", uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            runCatching {
-                context.startActivity(Intent.createChooser(intent, "Share Debug Log (.txt)"))
-            }.onFailure {
-                Toast.makeText(context, "Unable to open share sheet.", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
 
     fun shareFlightGpx(record: FlightRecord) {
         if (exportingFlightId != null) return
@@ -144,7 +119,7 @@ fun FlightsScreen(telemetry: TelemetryState) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = { FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_TOGGLE_RECORD) },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (telemetry.isRecording) colors.red.copy(alpha = 0.22f) else colors.accent,
                             contentColor = if (telemetry.isRecording) colors.red else Color.Black
@@ -156,7 +131,7 @@ fun FlightsScreen(telemetry: TelemetryState) {
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (telemetry.isRecording) "PAUSE LOG" else "START LOG", style = monoStyle(11.sp, FontWeight.ExtraBold))
+                        Text(if (telemetry.isRecording) "PAUSE" else "RECORD", style = monoStyle(11.sp, FontWeight.ExtraBold))
                     }
 
                     OutlinedButton(
@@ -164,7 +139,7 @@ fun FlightsScreen(telemetry: TelemetryState) {
                             if (telemetry.recordedPointCount > 0) confirmReset = true
                             else FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_RESET)
                         },
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, tint = colors.textPrimary, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -175,75 +150,38 @@ fun FlightsScreen(telemetry: TelemetryState) {
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = {
-                        FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_STOP_SERVICE)
-                        Toast.makeText(context, "Background GPS tracking stopped", Toast.LENGTH_SHORT).show()
+                        if (telemetry.isTrackingActive) {
+                            if (telemetry.isRecording) {
+                                confirmStopGps = true
+                            } else {
+                                FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_STOP_SERVICE)
+                                Toast.makeText(context, "GPS tracking stopped", Toast.LENGTH_SHORT).show()
+                            }
+                        } else {
+                            val hasFine = ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.ACCESS_FINE_LOCATION
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (hasFine) {
+                                FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_START_TRACKING)
+                                Toast.makeText(context, "Starting GPS tracking...", Toast.LENGTH_SHORT).show()
+                            } else {
+                                onRequestLocationPermission()
+                            }
+                        }
                     },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)
                 ) {
-                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null, tint = colors.red, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("STOP BACKGROUND TRACKING", style = monoStyle(11.sp, FontWeight.Bold, colors.textMuted))
-                }
-            }
-        }
-
-        // Settings & Battery Options
-        item {
-            CockpitCard {
-                Text("COCKPIT & BATTERY PREFERENCES", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
-                Spacer(modifier = Modifier.height(8.dp))
-
-                PrefToggleRow(
-                    title = "Keep Screen Awake",
-                    subtitle = "Prevent sleep while app is open in window seat",
-                    checked = telemetry.keepScreenOn,
-                    onToggle = { TelemetryStore.toggleKeepScreenOn() }
-                )
-                HorizontalDivider(color = colors.border.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 6.dp))
-                PrefToggleRow(
-                    title = "Night-Vision Red Cockpit",
-                    subtitle = "Pure OLED black + red gauges for dark cabin flights",
-                    checked = telemetry.cockpitTheme == com.aerospeed.flight.data.CockpitTheme.NIGHT_RED,
-                    onToggle = { TelemetryStore.toggleTheme() }
-                )
-                HorizontalDivider(color = colors.border.copy(alpha = 0.5f), modifier = Modifier.padding(vertical = 6.dp))
-                PrefToggleRow(
-                    title = "OLED Dimmed Battery Saver",
-                    subtitle = "Dims screen brightness while keeping GPS active",
-                    checked = telemetry.batterySaverDim,
-                    onToggle = { TelemetryStore.toggleBatterySaverDim() }
-                )
-            }
-        }
-
-        // Diagnostics & Crash Log Export
-        item {
-            CockpitCard {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("DIAGNOSTICS & CRASH LOG", style = monoStyle(10.sp, FontWeight.Bold, colors.textMuted), letterSpacing = 1.sp)
-                    Text(
-                        text = "${(debugLogBytes / 1024L).coerceAtLeast(if (debugLogBytes > 0L) 1L else 0L)} KB / 200 KB",
-                        style = monoStyle(10.sp, FontWeight.Bold, colors.accent)
+                    Icon(
+                        if (telemetry.isTrackingActive) Icons.Default.PowerSettingsNew else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = if (telemetry.isTrackingActive) colors.red else colors.accent,
+                        modifier = Modifier.size(16.dp)
                     )
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    "Rolling local log of service lifecycle, permissions, GPS restarts, multipath rejections, and crashes (no coordinates stored).",
-                    fontSize = 11.sp,
-                    color = colors.textMuted
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = { shareDebugLog() },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.BugReport, contentDescription = null, tint = colors.accent, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("SHARE DEBUG LOG (.TXT)", style = monoStyle(11.sp, FontWeight.Bold, colors.textPrimary))
+                    Text(
+                        if (telemetry.isTrackingActive) "STOP GPS" else "START GPS",
+                        style = monoStyle(11.sp, FontWeight.Bold, if (telemetry.isTrackingActive) colors.red else colors.accent)
+                    )
                 }
             }
         }
@@ -268,7 +206,7 @@ fun FlightsScreen(telemetry: TelemetryState) {
             item {
                 CockpitCard {
                     Text(
-                        "No recorded flights yet. Flights auto-record on takeoff (> 75 kts), or tap START LOG / DEMO SIM to test GPX export.",
+                        "No recorded flights yet. Flights auto-record on takeoff (> 75 kts), or tap RECORD. Use Settings & Tools (⚙) to run the Demo Simulator.",
                         fontSize = 12.sp,
                         color = colors.textMuted
                     )
@@ -370,6 +308,30 @@ fun FlightsScreen(telemetry: TelemetryState) {
         )
     }
 
+    if (confirmStopGps) {
+        AlertDialog(
+            onDismissRequest = { confirmStopGps = false },
+            containerColor = colors.surface,
+            title = { Text("Stop GPS & save active flight?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    "Your recorded track points will be saved to the Flight Logbook before GPS tracking stops.",
+                    color = colors.textMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStopGps = false
+                    FlightTrackingService.sendAction(context, FlightTrackingService.ACTION_STOP_SERVICE)
+                    Toast.makeText(context, "GPS tracking stopped", Toast.LENGTH_SHORT).show()
+                }) { Text("STOP GPS", color = colors.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStopGps = false }) { Text("CANCEL", color = colors.textMuted) }
+            }
+        )
+    }
+
     deleteCandidate?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteCandidate = null },
@@ -385,35 +347,6 @@ fun FlightsScreen(telemetry: TelemetryState) {
             dismissButton = {
                 TextButton(onClick = { deleteCandidate = null }) { Text("CANCEL", color = colors.textMuted) }
             }
-        )
-    }
-}
-
-@Composable
-private fun PrefToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onToggle: () -> Unit
-) {
-    val colors = LocalCockpitColors.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = colors.textPrimary)
-            Text(subtitle, fontSize = 11.sp, color = colors.textMuted)
-        }
-        Spacer(modifier = Modifier.width(8.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = { onToggle() },
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.Black,
-                checkedTrackColor = colors.accent
-            )
         )
     }
 }

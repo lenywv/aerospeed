@@ -26,6 +26,12 @@ import java.util.TimeZone
 class FlightDatabase(private val context: Context) :
     SQLiteOpenHelper(context, "aerospeed_flights.db", null, DB_VERSION) {
 
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        db.setForeignKeyConstraintsEnabled(true)
+    }
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -50,7 +56,7 @@ class FlightDatabase(private val context: Context) :
             """
             CREATE TABLE track_points (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                flight_id INTEGER NOT NULL,
+                flight_id INTEGER NOT NULL REFERENCES flights(id) ON DELETE CASCADE,
                 lat REAL NOT NULL,
                 lon REAL NOT NULL,
                 msl_alt_m REAL NOT NULL,
@@ -73,16 +79,25 @@ class FlightDatabase(private val context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
-            val alterStatements = listOf(
-                "ALTER TABLE track_points ADD COLUMN h_acc_m REAL",
-                "ALTER TABLE track_points ADD COLUMN v_acc_m REAL",
-                "ALTER TABLE track_points ADD COLUMN sats_used INTEGER",
-                "ALTER TABLE track_points ADD COLUMN sats_view INTEGER",
-                "ALTER TABLE track_points ADD COLUMN flight_phase TEXT",
-                "ALTER TABLE track_points ADD COLUMN alt_source TEXT"
+            val existingColumns = mutableSetOf<String>()
+            db.rawQuery("PRAGMA table_info(track_points)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) {
+                    if (nameIdx >= 0) existingColumns.add(c.getString(nameIdx))
+                }
+            }
+            val migrations = listOf(
+                "h_acc_m" to "ALTER TABLE track_points ADD COLUMN h_acc_m REAL",
+                "v_acc_m" to "ALTER TABLE track_points ADD COLUMN v_acc_m REAL",
+                "sats_used" to "ALTER TABLE track_points ADD COLUMN sats_used INTEGER",
+                "sats_view" to "ALTER TABLE track_points ADD COLUMN sats_view INTEGER",
+                "flight_phase" to "ALTER TABLE track_points ADD COLUMN flight_phase TEXT",
+                "alt_source" to "ALTER TABLE track_points ADD COLUMN alt_source TEXT"
             )
-            for (sql in alterStatements) {
-                runCatching { db.execSQL(sql) }
+            for ((col, sql) in migrations) {
+                if (col !in existingColumns) {
+                    db.execSQL(sql)
+                }
             }
         }
     }
@@ -120,7 +135,7 @@ class FlightDatabase(private val context: Context) :
         totalPointCount: Int
     ) {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             for (pt in points) {
                 val pcv = ContentValues().apply {
@@ -264,7 +279,7 @@ class FlightDatabase(private val context: Context) :
 
     fun deleteFlight(flightId: Long) {
         val db = writableDatabase
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             db.delete("track_points", "flight_id = ?", arrayOf(flightId.toString()))
             db.delete("flights", "id = ?", arrayOf(flightId.toString()))

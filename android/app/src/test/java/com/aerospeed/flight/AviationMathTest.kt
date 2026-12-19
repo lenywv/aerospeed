@@ -61,4 +61,23 @@ class AviationMathTest {
         val y = AviationMath.latToMercatorY(lat)
         assertEquals(lat, AviationMath.mercatorYToLat(y), 1e-6)
     }
+
+    @Test
+    fun flightPhaseHysteresisPreventsCruiseFlickerAndFalseGround() {
+        // Moderate VSI noise (+320 fpm) while cruising should stay CRUISE
+        val stayCruise = AviationMath.detectFlightPhase(
+            hasFix = true, isSimulating = false, speedKts = 420.0, mslAltFt = 34000.0,
+            vsiFpm = 320.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+            currentPhase = FlightPhase.CRUISE
+        )
+        assertEquals(FlightPhase.CRUISE, stayCruise)
+
+        // Level airborne flight at 105 kts should NOT report GROUND
+        val slowAirborne = AviationMath.detectFlightPhase(
+            hasFix = true, isSimulating = false, speedKts = 105.0, mslAltFt = 4500.0,
+            vsiFpm = 20.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+            currentPhase = FlightPhase.CRUISE
+        )
+        assertEquals(FlightPhase.CRUISE, slowAirborne)
+    }
 }

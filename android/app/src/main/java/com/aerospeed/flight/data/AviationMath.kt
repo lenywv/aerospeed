@@ -112,8 +112,8 @@ object AviationMath {
     }
 
     /**
-     * Elevation-aware flight phase detection — fixes false "IN FLIGHT" at high-elevation airports
-     * like BLR (3,000 ft), IXL (10,682 ft), DEN (5,434 ft), MEX (7,316 ft).
+     * Elevation-aware flight phase detection with VSI hysteresis — fixes false "IN FLIGHT" at
+     * high-elevation airports (BLR, IXL, DEN, MEX) and prevents CLIMB/CRUISE/DESCENT flicker.
      */
     fun detectFlightPhase(
         hasFix: Boolean,
@@ -124,7 +124,8 @@ object AviationMath {
         depAirport: Airport?,
         arrAirport: Airport?,
         lat: Double,
-        lon: Double
+        lon: Double,
+        currentPhase: FlightPhase = FlightPhase.STANDBY
     ): FlightPhase {
         if (!hasFix && !isSimulating) return FlightPhase.STANDBY
 
@@ -140,14 +141,23 @@ object AviationMath {
 
         if (speedKts < 12.0 && abs(vsiFpm) < 250.0) return FlightPhase.GROUND
         if (speedKts < 60.0 && abs(vsiFpm) < 300.0 && (aglFt == null || aglFt < 800.0)) return FlightPhase.TAXI
-        if (speedKts >= 65.0 && vsiFpm > 350.0 && (aglFt != null && aglFt < 4000.0 || mslAltFt < 6000.0)) {
+
+        // Hysteresis thresholds prevent rapid oscillation when cabin GPS VSI fluctuates by ±200-350 fpm
+        val climbingNow = currentPhase == FlightPhase.CLIMB || currentPhase == FlightPhase.TAKEOFF
+        val descendingNow = currentPhase == FlightPhase.DESCENT || currentPhase == FlightPhase.APPROACH
+        val climbThresh = if (climbingNow) 180.0 else 400.0
+        val descentThresh = if (descendingNow) -180.0 else -400.0
+
+        if (speedKts >= 65.0 && vsiFpm > 350.0 && ((aglFt != null && aglFt < 4000.0) || mslAltFt < 6000.0)) {
             return FlightPhase.TAKEOFF
         }
-        if (vsiFpm > 280.0 && speedKts > 80.0) return FlightPhase.CLIMB
-        if (vsiFpm < -280.0 && speedKts > 80.0) {
+        if (vsiFpm > climbThresh && speedKts > 80.0) return FlightPhase.CLIMB
+        if (vsiFpm < descentThresh && speedKts > 80.0) {
             return if (aglFt != null && aglFt < 5000.0) FlightPhase.APPROACH else FlightPhase.DESCENT
         }
-        if (speedKts >= 130.0) return FlightPhase.CRUISE
+        if (speedKts >= 80.0) {
+            return if (descendingNow && aglFt != null && aglFt < 4000.0) FlightPhase.APPROACH else FlightPhase.CRUISE
+        }
         return FlightPhase.GROUND
     }
 

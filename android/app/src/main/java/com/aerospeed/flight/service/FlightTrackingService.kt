@@ -104,6 +104,10 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
     private var altCandidateTimeMs = 0L
     private var altCandidateCount = 0
 
+    // Flight phase dwell debounce (prevents 1-2s VSI noise from flickering CLIMB/CRUISE/DESCENT)
+    private var pendingPhase: FlightPhase? = null
+    private var pendingPhaseCount = 0
+
     // Barometer smoothing
     private var lastPressureHpa: Float? = null
     private var lastCabinAltFt: Double? = null
@@ -278,6 +282,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         altCandidateCount = 0
         altCandidateM = Double.NaN
         altCandidateTimeMs = 0L
+        pendingPhase = null
+        pendingPhaseCount = 0
     }
 
     private fun restartGpsAndGnss() {
@@ -735,7 +741,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
 
         val finalTrack = if (computedBearing != null && smoothedSpeed > 1.5) computedBearing else cur.trackDeg
-        val phase = AviationMath.detectFlightPhase(
+        val rawPhase = AviationMath.detectFlightPhase(
             hasFix = true,
             isSimulating = isSim,
             speedKts = speedKts,
@@ -744,8 +750,29 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             depAirport = cur.depAirport,
             arrAirport = cur.arrAirport,
             lat = lat,
-            lon = lon
+            lon = lon,
+            currentPhase = cur.flightPhase
         )
+        val phase = if (cur.flightPhase == FlightPhase.STANDBY || rawPhase == cur.flightPhase || isSim) {
+            pendingPhase = null
+            pendingPhaseCount = 0
+            rawPhase
+        } else {
+            if (pendingPhase == rawPhase) {
+                pendingPhaseCount++
+            } else {
+                pendingPhase = rawPhase
+                pendingPhaseCount = 1
+            }
+            val requiredDwell = if (rawPhase == FlightPhase.TAKEOFF) 2 else 4
+            if (pendingPhaseCount >= requiredDwell) {
+                pendingPhase = null
+                pendingPhaseCount = 0
+                rawPhase
+            } else {
+                cur.flightPhase
+            }
+        }
 
         // Auto-start recording when airborne (> 75 kts) so passengers never lose a flight
         var isRecording = cur.isRecording

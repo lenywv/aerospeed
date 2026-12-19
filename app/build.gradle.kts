@@ -8,16 +8,43 @@ android {
     namespace = "com.aerospeed.flight"
     compileSdk = 35
 
+    val releaseStorePath = (project.findProperty("ANDROID_KEYSTORE_PATH") as? String)
+        ?: System.getenv("ANDROID_KEYSTORE_PATH")
+    val releaseStorePassword = (project.findProperty("ANDROID_KEYSTORE_PASSWORD") as? String)
+        ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = (project.findProperty("ANDROID_KEY_ALIAS") as? String)
+        ?: System.getenv("ANDROID_KEY_ALIAS")
+    val releaseKeyPassword = (project.findProperty("ANDROID_KEY_PASSWORD") as? String)
+        ?: System.getenv("ANDROID_KEY_PASSWORD")
+    val hasReleaseSigning = !releaseStorePath.isNullOrBlank() &&
+        !releaseStorePassword.isNullOrBlank() &&
+        !releaseKeyAlias.isNullOrBlank() &&
+        !releaseKeyPassword.isNullOrBlank() &&
+        file(releaseStorePath).exists()
+
     defaultConfig {
         applicationId = "com.aerospeed.flight"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = (project.findProperty("versionCode") as? String)?.toIntOrNull()
+            ?: System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull()
+            ?: 1
         versionName = "0.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -29,8 +56,14 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Sign release with debug keystore by default for easy sideloading if no release keystore configured
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                if (System.getenv("CI") == "true") {
+                    logger.warn("ANDROID_KEYSTORE_* not configured; release build is signed with an ephemeral debug keystore and cannot upgrade across CI runs.")
+                }
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             applicationIdSuffix = ""

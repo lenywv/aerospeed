@@ -1,6 +1,11 @@
 package com.aerospeed.flight.data
 
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
+import java.util.Locale
 import java.util.TimeZone
 import kotlin.math.*
 
@@ -13,7 +18,8 @@ object AviationMath {
     const val FT_PER_M = 3.2808399
 
     fun shortestAngleDelta(fromDeg: Double, toDeg: Double): Double {
-        return ((toDeg - fromDeg + 540.0) % 360.0) - 180.0
+        if (!fromDeg.isFinite() || !toDeg.isFinite()) return 0.0
+        return ((((toDeg - fromDeg + 540.0) % 360.0) + 360.0) % 360.0) - 180.0
     }
 
     fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
@@ -41,6 +47,10 @@ object AviationMath {
         lon2: Double,
         steps: Int = 96
     ): List<Pair<Double, Double>> {
+        if (!lat1.isFinite() || !lon1.isFinite() || !lat2.isFinite() || !lon2.isFinite()) {
+            return emptyList()
+        }
+        val safeSteps = steps.coerceAtLeast(1)
         val p1 = Math.toRadians(lat1)
         val l1 = Math.toRadians(lon1)
         val p2 = Math.toRadians(lat2)
@@ -58,8 +68,33 @@ object AviationMath {
         if (omega < 1e-6) return listOf(lat1 to lon1, lat2 to lon2)
 
         val sinOmega = sin(omega)
-        return (0..steps).map { i ->
-            val f = i.toDouble() / steps
+        if (sinOmega < 1e-6) {
+            // Nearly antipodal points: pick an orthogonal unit axis perpendicular to p1
+            val ax = if (abs(z1) > 0.9) 1.0 else 0.0
+            val ay = 0.0
+            val az = if (abs(z1) > 0.9) 0.0 else 1.0
+            var ux = y1 * az - z1 * ay
+            var uy = z1 * ax - x1 * az
+            var uz = x1 * ay - y1 * ax
+            val uNorm = sqrt(ux * ux + uy * uy + uz * uz).coerceAtLeast(1e-9)
+            ux /= uNorm
+            uy /= uNorm
+            uz /= uNorm
+            return (0..safeSteps).map { i ->
+                val theta = (i.toDouble() / safeSteps) * PI
+                val c = cos(theta)
+                val s = sin(theta)
+                val x = c * x1 + s * ux
+                val y = c * y1 + s * uy
+                val z = c * z1 + s * uz
+                val lat = Math.toDegrees(atan2(z, sqrt(x * x + y * y)))
+                val lon = Math.toDegrees(atan2(y, x))
+                lat to lon
+            }
+        }
+
+        return (0..safeSteps).map { i ->
+            val f = i.toDouble() / safeSteps
             val a = sin((1.0 - f) * omega) / sinOmega
             val b = sin(f * omega) / sinOmega
             val x = a * x1 + b * x2
@@ -73,7 +108,8 @@ object AviationMath {
 
     /** Returns Pair(speedOfSoundMS, oatCelsius) using ISA standard troposphere/tropopause model */
     fun isaAtmosphere(altMeters: Double): Pair<Double, Double> {
-        val clamped = max(0.0, altMeters)
+        val safeAlt = if (altMeters.isFinite()) altMeters else 0.0
+        val clamped = max(0.0, safeAlt)
         val tempC = if (clamped <= 11000.0) 15.0 - 0.0065 * clamped else -56.5
         val tempK = max(1.0, tempC + 273.15)
         val speedOfSound = 20.0468 * sqrt(tempK)
@@ -82,18 +118,16 @@ object AviationMath {
 
     /** Standard barometric pressure altitude in feet (cabin altitude inside pressurized aircraft) */
     fun pressureToAltitudeFeet(hPa: Float): Double {
-        if (hPa <= 10f) return 0.0
+        if (!hPa.isFinite() || hPa <= 10f) return 0.0
         val altM = 44330.77 * (1.0 - (hPa.toDouble() / 1013.25).pow(0.1902632))
         return altM * FT_PER_M
     }
 
     /** Bilinear interpolation on EGM96 15-deg global geoid undulation grid (meters) */
     fun geoidUndulationMeters(lat: Double, lon: Double, grid: Array<DoubleArray>): Double {
-        if (grid.isEmpty() || grid[0].isEmpty()) return 0.0
+        if (!lat.isFinite() || !lon.isFinite() || grid.size < 2 || grid[0].size < 2) return 0.0
         val clampedLat = lat.coerceIn(-90.0, 90.0)
-        var normLon = lon
-        while (normLon < -180.0) normLon += 360.0
-        while (normLon > 180.0) normLon -= 360.0
+        val normLon = ((((lon + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
 
         val rowF = (90.0 - clampedLat) / 15.0
         val colF = (normLon + 180.0) / 15.0
@@ -125,38 +159,59 @@ object AviationMath {
         arrAirport: Airport?,
         lat: Double,
         lon: Double,
-        currentPhase: FlightPhase = FlightPhase.STANDBY
+        currentPhase: FlightPhase = FlightPhase.STANDBY,
+        nearestAirport: Airport? = null
     ): FlightPhase {
         if (!hasFix && !isSimulating) return FlightPhase.STANDBY
 
-        // Estimate AGL if near departure or arrival airport
-        val refElevFt = when {
-            depAirport != null && haversineMeters(lat, lon, depAirport.lat, depAirport.lon) < 25000.0 ->
-                depAirport.elevationFt.toDouble()
-            arrAirport != null && haversineMeters(lat, lon, arrAirport.lat, arrAirport.lon) < 25000.0 ->
-                arrAirport.elevationFt.toDouble()
-            else -> null
+        // Estimate AGL using the closest nearby airport (selected route or nearest database airport)
+        var bestDistM = 25_000.0
+        var refElevFt: Double? = null
+        for (apt in listOfNotNull(depAirport, arrAirport, nearestAirport)) {
+            val d = haversineMeters(lat, lon, apt.lat, apt.lon)
+            if (d < bestDistM) {
+                bestDistM = d
+                refElevFt = apt.elevationFt.toDouble()
+            }
         }
         val aglFt = if (refElevFt != null) mslAltFt - refElevFt else null
 
-        if (speedKts < 12.0 && abs(vsiFpm) < 250.0) return FlightPhase.GROUND
-        if (speedKts < 60.0 && abs(vsiFpm) < 300.0 && (aglFt == null || aglFt < 800.0)) return FlightPhase.TAXI
+        if (speedKts < 12.0 && abs(vsiFpm) < 250.0 && (aglFt == null || aglFt < 500.0)) {
+            return FlightPhase.GROUND
+        }
+        if (speedKts < 60.0 && abs(vsiFpm) < 300.0 && (aglFt == null || aglFt < 800.0)) {
+            return FlightPhase.TAXI
+        }
 
         // Hysteresis thresholds prevent rapid oscillation when cabin GPS VSI fluctuates by ±200-350 fpm
         val climbingNow = currentPhase == FlightPhase.CLIMB || currentPhase == FlightPhase.TAKEOFF
         val descendingNow = currentPhase == FlightPhase.DESCENT || currentPhase == FlightPhase.APPROACH
         val climbThresh = if (climbingNow) 180.0 else 400.0
         val descentThresh = if (descendingNow) -180.0 else -400.0
+        val takeoffVsiThresh = if (currentPhase == FlightPhase.TAKEOFF) 200.0 else 350.0
+        val lowAltForTakeoff = aglFt?.let { it < 4000.0 } ?: (mslAltFt < 6000.0)
 
-        if (speedKts >= 65.0 && vsiFpm > 350.0 && ((aglFt != null && aglFt < 4000.0) || mslAltFt < 6000.0)) {
+        if (speedKts >= 65.0 && vsiFpm > takeoffVsiThresh && lowAltForTakeoff) {
             return FlightPhase.TAKEOFF
         }
-        if (vsiFpm > climbThresh && speedKts > 80.0) return FlightPhase.CLIMB
-        if (vsiFpm < descentThresh && speedKts > 80.0) {
-            return if (aglFt != null && aglFt < 5000.0) FlightPhase.APPROACH else FlightPhase.DESCENT
-        }
-        if (speedKts >= 80.0) {
+
+        val wasAirborne = currentPhase == FlightPhase.TAKEOFF ||
+            currentPhase == FlightPhase.CLIMB ||
+            currentPhase == FlightPhase.CRUISE ||
+            currentPhase == FlightPhase.DESCENT ||
+            currentPhase == FlightPhase.APPROACH
+        val likelyAirborne = speedKts >= 80.0 || (speedKts >= 60.0 && (wasAirborne || (aglFt != null && aglFt >= 500.0)))
+
+        if (likelyAirborne) {
+            if (vsiFpm > climbThresh) return FlightPhase.CLIMB
+            if (vsiFpm < descentThresh) {
+                return if (aglFt != null && aglFt < 5000.0) FlightPhase.APPROACH else FlightPhase.DESCENT
+            }
             return if (descendingNow && aglFt != null && aglFt < 4000.0) FlightPhase.APPROACH else FlightPhase.CRUISE
+        }
+
+        if (speedKts >= 12.0 && (aglFt == null || aglFt < 800.0)) {
+            return FlightPhase.TAXI
         }
         return FlightPhase.GROUND
     }
@@ -173,14 +228,15 @@ object AviationMath {
 
     fun formatSpeed(ms: Double, unit: SpeedUnit, altMeters: Double): String {
         val v = convertSpeed(ms, unit, altMeters)
-        return if (unit == SpeedUnit.MACH) String.format("%.2f", v) else v.roundToInt().toString()
+        if (!v.isFinite()) return "---"
+        return if (unit == SpeedUnit.MACH) String.format(Locale.US, "%.2f", v) else v.roundToInt().toString()
     }
 
     fun formatAltitude(meters: Double, unit: AltUnit, hasAltitude: Boolean): Pair<String, String> {
-        if (!hasAltitude) return "---" to unit.label
+        if (!hasAltitude || !meters.isFinite()) return "---" to unit.label
         return when (unit) {
-            AltUnit.FT -> String.format("%,d", (meters * FT_PER_M).roundToInt()) to "FT"
-            AltUnit.M -> String.format("%,d", meters.roundToInt()) to "M"
+            AltUnit.FT -> String.format(Locale.US, "%,d", (meters * FT_PER_M).roundToInt()) to "FT"
+            AltUnit.M -> String.format(Locale.US, "%,d", meters.roundToInt()) to "M"
             AltUnit.FL -> {
                 val fl = max(0, ((meters * FT_PER_M) / 100.0).roundToInt())
                 "FL${fl.toString().padStart(3, '0')}" to ""
@@ -188,13 +244,21 @@ object AviationMath {
         }
     }
 
+    fun formatHeadingDegrees(deg: Double?): String {
+        if (deg == null || !deg.isFinite()) return "---°"
+        val norm = (((deg % 360.0) + 360.0) % 360.0).roundToInt() % 360
+        return "${norm.toString().padStart(3, '0')}°"
+    }
+
     fun cardinalShort(deg: Double): String {
+        if (!deg.isFinite()) return "---"
         val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
         val norm = ((deg % 360.0) + 360.0) % 360.0
         return dirs[((norm / 45.0).roundToInt()) % 8]
     }
 
     fun cardinalFull(deg: Double): String {
+        if (!deg.isFinite()) return "---"
         val dirs = arrayOf(
             "NORTH", "NORTH-EAST", "EAST", "SOUTH-EAST",
             "SOUTH", "SOUTH-WEST", "WEST", "NORTH-WEST"
@@ -208,7 +272,7 @@ object AviationMath {
         val h = s / 3600
         val m = (s % 3600) / 60
         val sec = s % 60
-        return String.format("%02d:%02d:%02d", h, m, sec)
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, sec)
     }
 
     fun formatRemainingHm(remSec: Long): String {
@@ -223,7 +287,19 @@ object AviationMath {
         cal.timeInMillis = epochMs + tzOffsetMinutes * 60_000L
         val hh = cal.get(Calendar.HOUR_OF_DAY)
         val mm = cal.get(Calendar.MINUTE)
-        return String.format("%02d:%02d", hh, mm)
+        return String.format(Locale.US, "%02d:%02d", hh, mm)
+    }
+
+    fun formatClockForZone(epochMs: Long, tzId: String?, fallbackOffsetMinutes: Int): String {
+        if (!tzId.isNullOrBlank()) {
+            val formatted = runCatching {
+                Instant.ofEpochMilli(epochMs)
+                    .atZone(ZoneId.of(tzId))
+                    .format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
+            }.getOrNull()
+            if (formatted != null) return formatted
+        }
+        return formatClockWithOffset(epochMs, fallbackOffsetMinutes)
     }
 
     /**
@@ -242,28 +318,34 @@ object AviationMath {
         val declRad = asin(sin(obliquity) * sin(eclipticLon))
         val declDeg = Math.toDegrees(declRad)
 
-        // Subsolar longitude from UTC hour + equation of time approximation
+        // Subsolar longitude from UTC hour + Equation of Time approximation
         val utcHours = ((epochMs % 86_400_000L) / 3_600_000.0 + 24.0) % 24.0
-        var subLon = (12.0 - utcHours) * 15.0
-        while (subLon > 180.0) subLon -= 360.0
-        while (subLon < -180.0) subLon += 360.0
+        val dayOfYear = Instant.ofEpochMilli(epochMs).atZone(ZoneOffset.UTC).dayOfYear
+        val b = 2.0 * PI * (dayOfYear - 81) / 365.0
+        val eotMin = 9.87 * sin(2.0 * b) - 7.53 * cos(b) - 1.5 * sin(b)
+        val rawSubLon = (12.0 - utcHours) * 15.0 - eotMin * 0.25
+        val subLon = ((((rawSubLon + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
         return declDeg to subLon
     }
 
     /** Solar terminator latitude for a given longitude given subsolar (declDeg, subLonDeg) */
     fun terminatorLatForLon(lonDeg: Double, declDeg: Double, subLonDeg: Double): Double {
         val declRad = Math.toRadians(declDeg)
-        if (abs(declRad) < 1e-4) return if (cos(Math.toRadians(lonDeg - subLonDeg)) >= 0) 85.0 else -85.0
         val dLonRad = Math.toRadians(lonDeg - subLonDeg)
+        if (abs(declRad) < 1e-4) {
+            val sign = if (declRad < 0.0) 1.0 else -1.0
+            return if (cos(dLonRad) >= 0.0) 85.0 * sign else -85.0 * sign
+        }
         val latRad = atan(-cos(dLonRad) / tan(declRad))
         return Math.toDegrees(latRad).coerceIn(-85.0, 85.0)
     }
 
     /** Web Mercator Y normalized in [0, 1] (top = +85.0511, bottom = -85.0511) */
     fun latToMercatorY(latDeg: Double): Double {
+        if (!latDeg.isFinite()) return 0.5
         val clamped = latDeg.coerceIn(-85.05112878, 85.05112878)
         val rad = Math.toRadians(clamped)
-        return (1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0
+        return ((1.0 - ln(tan(rad) + 1.0 / cos(rad)) / PI) / 2.0).coerceIn(0.0, 1.0)
     }
 
     fun mercatorYToLat(y: Double): Double {

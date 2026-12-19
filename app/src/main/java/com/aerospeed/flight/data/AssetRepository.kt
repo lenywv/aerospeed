@@ -195,6 +195,19 @@ class AssetRepository(private val context: Context) {
         return airports.firstOrNull { it.code == up }
     }
 
+    fun findNearestAirport(lat: Double, lon: Double, maxDistMeters: Double = 25_000.0): Airport? {
+        var bestDistM = maxDistMeters
+        var best: Airport? = null
+        for (apt in airports) {
+            val d = AviationMath.haversineMeters(lat, lon, apt.lat, apt.lon)
+            if (d <= bestDistM) {
+                bestDistM = d
+                best = apt
+            }
+        }
+        return best
+    }
+
     /** Offline "Flying Over / Nearest City or Airport" indicator */
     fun findNearestPlace(lat: Double, lon: Double): NearestPlace? {
         var bestDistM = Double.MAX_VALUE

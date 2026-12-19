@@ -911,6 +911,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
 
         val finalTrack = if (computedBearing != null && smoothedSpeed > 1.5) computedBearing else cur.trackDeg
+        val nearestAirport = TelemetryStore.assets.findNearestAirport(lat, lon)
         val rawPhase = AviationMath.detectFlightPhase(
             hasFix = true,
             isSimulating = isSim,
@@ -921,7 +922,8 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             arrAirport = cur.arrAirport,
             lat = lat,
             lon = lon,
-            currentPhase = cur.flightPhase
+            currentPhase = cur.flightPhase,
+            nearestAirport = nearestAirport
         )
         val phase = if (cur.flightPhase == FlightPhase.STANDBY || rawPhase == cur.flightPhase || isSim) {
             pendingPhase = null

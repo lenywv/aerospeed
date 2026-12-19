@@ -1,11 +1,17 @@
 package com.aerospeed.flight
 
 import com.aerospeed.flight.data.Airport
+import com.aerospeed.flight.data.AltUnit
 import com.aerospeed.flight.data.AviationMath
 import com.aerospeed.flight.data.FlightPhase
+import com.aerospeed.flight.data.SpeedUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Instant
+import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
 
 class AviationMathTest {
@@ -23,9 +29,108 @@ class AviationMathTest {
     }
 
     @Test
+    fun shortestAngleDeltaHandlesMultiTurnAndBoundaryAndNonFinite() {
+        // Multi-turn (> 540 deg) deltas must stay strictly within [-180, 180)
+        assertEquals(170.0, AviationMath.shortestAngleDelta(725.0, -185.0), 1e-6)
+        assertEquals(-160.0, AviationMath.shortestAngleDelta(-550.0, 10.0), 1e-6)
+        assertEquals(160.0, AviationMath.shortestAngleDelta(10.0, -550.0), 1e-6)
+        assertEquals(0.0, AviationMath.shortestAngleDelta(-720.0, 720.0), 1e-6)
+
+        // Exact +-180 deg boundary normalizes cleanly to -180.0
+        assertEquals(-180.0, AviationMath.shortestAngleDelta(0.0, 180.0), 1e-6)
+        assertEquals(-180.0, AviationMath.shortestAngleDelta(0.0, -180.0), 1e-6)
+        assertEquals(-180.0, AviationMath.shortestAngleDelta(0.0, 540.0), 1e-6)
+        assertEquals(-180.0, AviationMath.shortestAngleDelta(359.0, 179.0), 1e-6)
+
+        // Non-finite inputs guard to 0.0
+        assertEquals(0.0, AviationMath.shortestAngleDelta(Double.NaN, 10.0), 0.0)
+        assertEquals(0.0, AviationMath.shortestAngleDelta(10.0, Double.POSITIVE_INFINITY), 0.0)
+        assertEquals(0.0, AviationMath.shortestAngleDelta(Double.NEGATIVE_INFINITY, 10.0), 0.0)
+    }
+
+    @Test
+    fun greatCircleArcHandlesAntipodalNearPolarCoincidentAndNonFinite() {
+        val antipodalCases = listOf(
+            listOf(0.0, 0.0, 0.0, 180.0),
+            listOf(30.0, 10.0, -30.0, -170.0),
+            listOf(89.0, 0.0, -89.0, 180.0)
+        )
+        val steps = 96
+        val expectedStepM = (PI * 6_371_000.0) / steps
+
+        for ((lat1, lon1, lat2, lon2) in antipodalCases) {
+            val arc = AviationMath.greatCircleArc(lat1, lon1, lat2, lon2, steps = steps)
+            assertEquals(steps + 1, arc.size)
+            arc.forEach { (lat, lon) ->
+                assertTrue("Non-finite point ($lat, $lon)", lat.isFinite() && lon.isFinite())
+                assertTrue("Latitude out of bounds: $lat", lat in -90.0..90.0)
+                assertTrue("Longitude out of bounds: $lon", lon in -180.0..180.0)
+            }
+
+            // Endpoints match within tolerance (accounting for antimeridian wrap)
+            val startErrM = AviationMath.haversineMeters(lat1, lon1, arc.first().first, arc.first().second)
+            val endErrM = AviationMath.haversineMeters(lat2, lon2, arc.last().first, arc.last().second)
+            assertTrue("Start endpoint drifted by $startErrM m", startErrM < 50.0)
+            assertTrue("End endpoint drifted by $endErrM m", endErrM < 50.0)
+
+            // Adjacent spacing stays smooth and uniform along the half-meridian arc
+            for (i in 0 until arc.lastIndex) {
+                val segM = AviationMath.haversineMeters(
+                    arc[i].first, arc[i].second,
+                    arc[i + 1].first, arc[i + 1].second
+                )
+                assertTrue(
+                    "Segment $i length $segM m diverged from expected $expectedStepM m",
+                    abs(segM - expectedStepM) < 1_000.0
+                )
+            }
+        }
+
+        // Coincident points return exact endpoints; non-finite returns empty list
+        assertEquals(
+            listOf(28.5562 to 77.1, 28.5562 to 77.1),
+            AviationMath.greatCircleArc(28.5562, 77.1, 28.5562, 77.1)
+        )
+        assertTrue(AviationMath.greatCircleArc(Double.NaN, 0.0, 10.0, 10.0).isEmpty())
+    }
+
+    @Test
+    fun geoidUndulationMetersInterpolatesGlobalSpotsAndWrapsInO1() {
+        val grid = loadEgm96Grid()
+        assertTrue("Expected 13x25 EGM96 grid", grid.size == 13 && grid[0].size == 25)
+
+        // Known major anomalies: Sri Lanka/Indian Ocean negative, Iceland/North Atlantic positive
+        val sriLanka = AviationMath.geoidUndulationMeters(6.0, 78.0, grid)
+        val iceland = AviationMath.geoidUndulationMeters(65.0, -18.0, grid)
+        val equatorPrime = AviationMath.geoidUndulationMeters(0.0, 0.0, grid)
+        val northPole = AviationMath.geoidUndulationMeters(90.0, 0.0, grid)
+        val southPole = AviationMath.geoidUndulationMeters(-90.0, 0.0, grid)
+
+        assertTrue("Expected strong negative Indian Ocean geoid undulation, got $sriLanka", sriLanka in -110.0..-60.0)
+        assertTrue("Expected strong positive North Atlantic geoid undulation, got $iceland", iceland in 30.0..75.0)
+        assertTrue("Equator value out of global bounds: $equatorPrime", equatorPrime.isFinite() && equatorPrime in -110.0..90.0)
+        assertEquals(13.0, northPole, 1e-6)
+        assertEquals(-30.0, southPole, 1e-6)
+
+        // Longitude wrap across -180 / +180 / +540 / -540 must be identical without looping
+        val ref = AviationMath.geoidUndulationMeters(28.5, -180.0, grid)
+        assertEquals(ref, AviationMath.geoidUndulationMeters(28.5, 180.0, grid), 1e-9)
+        assertEquals(ref, AviationMath.geoidUndulationMeters(28.5, 540.0, grid), 1e-9)
+        assertEquals(ref, AviationMath.geoidUndulationMeters(28.5, -540.0, grid), 1e-9)
+
+        // Latitude clamping and degenerate/non-finite guards
+        assertEquals(northPole, AviationMath.geoidUndulationMeters(120.0, 45.0, grid), 1e-6)
+        assertEquals(southPole, AviationMath.geoidUndulationMeters(-120.0, 45.0, grid), 1e-6)
+        assertEquals(0.0, AviationMath.geoidUndulationMeters(Double.NaN, 0.0, grid), 0.0)
+        assertEquals(0.0, AviationMath.geoidUndulationMeters(0.0, Double.POSITIVE_INFINITY, grid), 0.0)
+        assertEquals(0.0, AviationMath.geoidUndulationMeters(0.0, 0.0, emptyArray()), 0.0)
+        assertEquals(0.0, AviationMath.geoidUndulationMeters(0.0, 0.0, arrayOf(doubleArrayOf(5.0))), 0.0)
+    }
+
+    @Test
     fun cabinBarometerFormulaMatchesStandardAtmosphere() {
         assertEquals(0.0, AviationMath.pressureToAltitudeFeet(1013.25f), 5.0)
-        // ~790 hPa corresponds to ~6,700-6,800 ft typical Boeing 787/A350 cabin pressure altitude
+        // ~790 hPa corresponds to ~6,750 ft typical Boeing 787/A350 cabin pressure altitude
         val cabinFt = AviationMath.pressureToAltitudeFeet(790f)
         assertTrue("Expected ~6750 ft, got $cabinFt", cabinFt in 6500.0..7000.0)
     }
@@ -49,10 +154,302 @@ class AviationMathTest {
     }
 
     @Test
+    fun flightPhaseSweepCovers60To80KtContinuityAndTakeoffHysteresis() {
+        val speeds = listOf(0.0, 5.0, 12.0, 20.0, 40.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 100.0, 140.0, 200.0)
+        val vsis = listOf(1200.0, 0.0, -1200.0)
+        val startPhases = listOf(FlightPhase.STANDBY, FlightPhase.GROUND, FlightPhase.TAXI, FlightPhase.CRUISE)
+
+        // Sweep every combination to guarantee valid non-STANDBY phase labels with no unexpected fallthrough
+        for (spd in speeds) {
+            for (vsi in vsis) {
+                for (cur in startPhases) {
+                    val phase = AviationMath.detectFlightPhase(
+                        hasFix = true, isSimulating = false, speedKts = spd, mslAltFt = 3500.0,
+                        vsiFpm = vsi, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                        currentPhase = cur
+                    )
+                    assertTrue(
+                        "Invalid phase $phase for spd=$spd vsi=$vsi cur=$cur",
+                        phase != FlightPhase.STANDBY
+                    )
+                }
+            }
+        }
+
+        // Low-altitude climb across 65..85 kts must report TAKEOFF (no dead zone dropping to GROUND)
+        for (spd in listOf(65.0, 70.0, 75.0, 80.0, 85.0)) {
+            assertEquals(
+                "Expected TAKEOFF at $spd kt climbing",
+                FlightPhase.TAKEOFF,
+                AviationMath.detectFlightPhase(
+                    hasFix = true, isSimulating = false, speedKts = spd, mslAltFt = 1500.0,
+                    vsiFpm = 900.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                    currentPhase = FlightPhase.TAXI
+                )
+            )
+        }
+
+        // Airborne continuity across 60..85 kts when already CRUISE
+        for (spd in listOf(60.0, 65.0, 70.0, 75.0, 80.0, 85.0)) {
+            assertEquals(
+                FlightPhase.CRUISE,
+                AviationMath.detectFlightPhase(
+                    hasFix = true, isSimulating = false, speedKts = spd, mslAltFt = 4500.0,
+                    vsiFpm = 0.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                    currentPhase = FlightPhase.CRUISE
+                )
+            )
+            assertEquals(
+                FlightPhase.CLIMB,
+                AviationMath.detectFlightPhase(
+                    hasFix = true, isSimulating = false, speedKts = spd, mslAltFt = 8000.0,
+                    vsiFpm = 700.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                    currentPhase = FlightPhase.CRUISE
+                )
+            )
+            assertEquals(
+                FlightPhase.DESCENT,
+                AviationMath.detectFlightPhase(
+                    hasFix = true, isSimulating = false, speedKts = spd, mslAltFt = 8000.0,
+                    vsiFpm = -700.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                    currentPhase = FlightPhase.CRUISE
+                )
+            )
+        }
+
+        // Level roll below 60 kt is TAXI; level airborne at 80 kt transitions out of GROUND to CRUISE
+        assertEquals(
+            FlightPhase.TAXI,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 55.0, mslAltFt = 500.0,
+                vsiFpm = 0.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                currentPhase = FlightPhase.GROUND
+            )
+        )
+        assertEquals(
+            FlightPhase.CRUISE,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 80.0, mslAltFt = 500.0,
+                vsiFpm = 0.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                currentPhase = FlightPhase.GROUND
+            )
+        )
+
+        // TAKEOFF hysteresis: +250 fpm keeps TAKEOFF active, does not trigger TAKEOFF from TAXI
+        assertEquals(
+            FlightPhase.TAKEOFF,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 70.0, mslAltFt = 1200.0,
+                vsiFpm = 250.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                currentPhase = FlightPhase.TAKEOFF
+            )
+        )
+        assertEquals(
+            FlightPhase.TAXI,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 70.0, mslAltFt = 1200.0,
+                vsiFpm = 250.0, depAirport = null, arrAirport = null, lat = 20.0, lon = 78.0,
+                currentPhase = FlightPhase.TAXI
+            )
+        )
+    }
+
+    @Test
+    fun detectFlightPhaseUsesNearestAirportAglAndFallsBackWhenFar() {
+        val den = Airport("DEN", "Denver", "USA", 39.8561, -104.6737, 5431, -420)
+        val bom = Airport("BOM", "Mumbai", "India", 19.0896, 72.8656, 39, 330)
+        val leh = Airport("IXL", "Leh", "India", 34.1359, 77.5465, 10682, 330)
+
+        // Within 25 km of DEN using nearestAirport only (no route selected)
+        assertEquals(
+            FlightPhase.GROUND,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 3.0, mslAltFt = 5440.0,
+                vsiFpm = 0.0, depAirport = null, arrAirport = null, lat = den.lat, lon = den.lon,
+                nearestAirport = den
+            )
+        )
+        assertEquals(
+            FlightPhase.TAKEOFF,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 75.0, mslAltFt = 5800.0,
+                vsiFpm = 800.0, depAirport = null, arrAirport = null, lat = den.lat, lon = den.lon,
+                nearestAirport = den
+            )
+        )
+        // Low AGL near DEN during descent -> APPROACH
+        assertEquals(
+            FlightPhase.APPROACH,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 110.0, mslAltFt = 7500.0,
+                vsiFpm = -700.0, depAirport = null, arrAirport = null, lat = den.lat, lon = den.lon,
+                currentPhase = FlightPhase.CRUISE, nearestAirport = den
+            )
+        )
+
+        // Beyond 25 km (~55 km north of DEN), nearestAirport AGL is unavailable -> falls back to DESCENT
+        assertEquals(
+            FlightPhase.DESCENT,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 110.0, mslAltFt = 7500.0,
+                vsiFpm = -700.0, depAirport = null, arrAirport = null, lat = den.lat + 0.5, lon = den.lon,
+                currentPhase = FlightPhase.CRUISE, nearestAirport = den
+            )
+        )
+
+        // Closest airport wins over distant depAirport (IXL 10,682 ft beats BOM 39 ft)
+        assertEquals(
+            FlightPhase.APPROACH,
+            AviationMath.detectFlightPhase(
+                hasFix = true, isSimulating = false, speedKts = 120.0, mslAltFt = 12500.0,
+                vsiFpm = -700.0, depAirport = bom, arrAirport = null, lat = leh.lat, lon = leh.lon,
+                currentPhase = FlightPhase.CRUISE, nearestAirport = leh
+            )
+        )
+    }
+
+    @Test
     fun solarSubsolarPointReturnsValidLatitudeAndLongitude() {
         val (decl, lon) = AviationMath.subsolarPoint(1733616000000L) // Dec 2024
         assertTrue("Declination should be in [-24, 24], got $decl", abs(decl) <= 24.0)
         assertTrue("Subsolar lon should be in [-180, 180], got $lon", lon in -180.0..180.0)
+    }
+
+    @Test
+    fun subsolarPointAppliesEquationOfTimeAndSolsticeEquinoxBounds() {
+        // At 12:00 UTC, naive UTC-only solar longitude is 0.0 deg; EoT shifts it by -eotMin * 0.25 deg
+        val febTrough = AviationMath.subsolarPoint(Instant.parse("2026-02-11T12:00:00Z").toEpochMilli())
+        val novPeak = AviationMath.subsolarPoint(Instant.parse("2026-11-03T12:00:00Z").toEpochMilli())
+        val vernalEq = AviationMath.subsolarPoint(Instant.parse("2026-03-20T12:00:00Z").toEpochMilli())
+        val autumnEq = AviationMath.subsolarPoint(Instant.parse("2026-09-22T12:00:00Z").toEpochMilli())
+        val summerSol = AviationMath.subsolarPoint(Instant.parse("2026-06-21T12:00:00Z").toEpochMilli())
+        val winterSol = AviationMath.subsolarPoint(Instant.parse("2026-12-21T12:00:00Z").toEpochMilli())
+
+        // February EoT ~ -14 min => subsolar lon shifted east (+2.5..+4.5 deg)
+        assertTrue("Expected Feb EoT eastward shift, got ${febTrough.second}", febTrough.second in 2.5..4.5)
+        // November EoT ~ +16 min => subsolar lon shifted west (-5.0..-3.0 deg)
+        assertTrue("Expected Nov EoT westward shift, got ${novPeak.second}", novPeak.second in -5.0..-3.0)
+        // Equinox declinations near 0 deg, with nonzero EoT longitude offsets
+        assertTrue("Expected vernal decl near 0, got ${vernalEq.first}", abs(vernalEq.first) < 1.0)
+        assertTrue("Expected autumnal decl near 0, got ${autumnEq.first}", abs(autumnEq.first) < 1.0)
+        assertTrue("Expected vernal EoT eastward shift, got ${vernalEq.second}", vernalEq.second in 1.0..2.8)
+        assertTrue("Expected autumnal EoT westward shift, got ${autumnEq.second}", autumnEq.second in -2.8..-1.0)
+        // Solstice declinations near +-23.4 deg
+        assertTrue("Expected summer solstice decl ~23.4, got ${summerSol.first}", summerSol.first in 23.0..23.8)
+        assertTrue("Expected winter solstice decl ~-23.4, got ${winterSol.first}", winterSol.first in -23.8..-23.0)
+    }
+
+    @Test
+    fun terminatorLatForLonHandlesVernalEquinoxWithoutBlowupOrSignFlip() {
+        val equinoxEpoch = Instant.parse("2026-03-20T14:46:00Z").toEpochMilli()
+        val (eqDecl, eqSubLon) = AviationMath.subsolarPoint(equinoxEpoch)
+        assertTrue("Expected equinox declination near 0, got $eqDecl", abs(eqDecl) < 0.5)
+
+        val declCases = listOf(eqDecl, 0.0, 1e-6, -1e-6, 0.005, -0.005, 0.01, -0.01)
+        for (decl in declCases) {
+            for (lon in -180..180 step 15) {
+                val lat = AviationMath.terminatorLatForLon(lon.toDouble(), decl, eqSubLon)
+                assertTrue("Non-finite terminator lat for decl=$decl lon=$lon", lat.isFinite())
+                assertTrue("Terminator lat out of bounds: $lat", lat in -85.0..85.0)
+            }
+        }
+
+        // Verify sign continuity across the |declRad| = 1e-4 boundary (0.0057 deg)
+        assertEquals(
+            AviationMath.terminatorLatForLon(eqSubLon, 0.01, eqSubLon),
+            AviationMath.terminatorLatForLon(eqSubLon, 0.001, eqSubLon),
+            1e-6
+        )
+        assertEquals(
+            AviationMath.terminatorLatForLon(eqSubLon + 180.0, 0.01, eqSubLon),
+            AviationMath.terminatorLatForLon(eqSubLon + 180.0, 0.001, eqSubLon),
+            1e-6
+        )
+        assertEquals(
+            AviationMath.terminatorLatForLon(eqSubLon, -0.01, eqSubLon),
+            AviationMath.terminatorLatForLon(eqSubLon, -0.001, eqSubLon),
+            1e-6
+        )
+        assertEquals(
+            AviationMath.terminatorLatForLon(eqSubLon + 180.0, -0.01, eqSubLon),
+            AviationMath.terminatorLatForLon(eqSubLon + 180.0, -0.001, eqSubLon),
+            1e-6
+        )
+        // Exact +0.0 near-equinox day/night poles transition cleanly across +-90 deg longitude delta
+        assertEquals(-85.0, AviationMath.terminatorLatForLon(10.0, 1e-6, 10.0), 1e-6)
+        assertEquals(85.0, AviationMath.terminatorLatForLon(190.0, 1e-6, 10.0), 1e-6)
+        assertEquals(85.0, AviationMath.terminatorLatForLon(10.0, -1e-6, 10.0), 1e-6)
+        assertEquals(-85.0, AviationMath.terminatorLatForLon(190.0, -1e-6, 10.0), 1e-6)
+    }
+
+    @Test
+    fun formatHeadingDegreesPadsNormalizesAndGuardsNonFinite() {
+        assertEquals("000°", AviationMath.formatHeadingDegrees(0.0))
+        assertEquals("005°", AviationMath.formatHeadingDegrees(5.2))
+        assertEquals("359°", AviationMath.formatHeadingDegrees(359.4))
+        assertEquals("000°", AviationMath.formatHeadingDegrees(359.6))
+        assertEquals("359°", AviationMath.formatHeadingDegrees(-1.0))
+        assertEquals("000°", AviationMath.formatHeadingDegrees(-0.4))
+        assertEquals("000°", AviationMath.formatHeadingDegrees(-360.0))
+        assertEquals("000°", AviationMath.formatHeadingDegrees(360.0))
+        assertEquals("000°", AviationMath.formatHeadingDegrees(720.0))
+        assertEquals("005°", AviationMath.formatHeadingDegrees(725.2))
+        assertEquals("---°", AviationMath.formatHeadingDegrees(null))
+        assertEquals("---°", AviationMath.formatHeadingDegrees(Double.NaN))
+        assertEquals("---°", AviationMath.formatHeadingDegrees(Double.POSITIVE_INFINITY))
+        assertEquals("---°", AviationMath.formatHeadingDegrees(Double.NEGATIVE_INFINITY))
+    }
+
+    @Test
+    fun formatClockForZoneRespectsDstAndFallbackOffsets() {
+        val summerEpoch = Instant.parse("2026-07-15T16:30:00Z").toEpochMilli()
+        val winterEpoch = Instant.parse("2026-01-15T16:30:00Z").toEpochMilli()
+
+        // America/New_York: EDT (UTC-4) in July, EST (UTC-5) in January
+        assertEquals("12:30", AviationMath.formatClockForZone(summerEpoch, "America/New_York", -300))
+        assertEquals("11:30", AviationMath.formatClockForZone(winterEpoch, "America/New_York", -300))
+
+        // Fixed half-hour and quarter-hour offsets
+        assertEquals("22:00", AviationMath.formatClockForZone(summerEpoch, "Asia/Kolkata", 330))
+        assertEquals("22:15", AviationMath.formatClockForZone(summerEpoch, "Asia/Kathmandu", 345))
+
+        // Null, blank, or invalid ZoneId falls back to static offset minutes
+        assertEquals("22:00", AviationMath.formatClockForZone(summerEpoch, null, 330))
+        assertEquals("22:00", AviationMath.formatClockForZone(summerEpoch, "   ", 330))
+        assertEquals("11:30", AviationMath.formatClockForZone(winterEpoch, "Not/A_Zone", -300))
+    }
+
+    @Test
+    fun numericFormattingStaysUsLocaleSafeUnderTurkishAndGermanLocales() {
+        val prev = Locale.getDefault()
+        val testLocales = listOf(Locale("tr", "TR"), Locale.GERMANY)
+        val epoch = Instant.parse("2026-07-15T16:30:00Z").toEpochMilli()
+        try {
+            for (loc in testLocales) {
+                Locale.setDefault(loc)
+                val mach = AviationMath.formatSpeed(250.0, SpeedUnit.MACH, 10_668.0)
+                assertTrue("Expected dot decimal Mach in $loc, got '$mach'", mach.matches(Regex("""^\d+\.\d{2}$""")))
+                assertFalse("Unexpected comma decimal in $loc: '$mach'", mach.contains(','))
+
+                val (altFt, unitFt) = AviationMath.formatAltitude(10_668.0, AltUnit.FT, hasAltitude = true)
+                assertEquals("35,000", altFt)
+                assertEquals("FT", unitFt)
+
+                val (altM, unitM) = AviationMath.formatAltitude(10_668.0, AltUnit.M, hasAltitude = true)
+                assertEquals("10,668", altM)
+                assertEquals("M", unitM)
+
+                val (altFl, unitFl) = AviationMath.formatAltitude(10_668.0, AltUnit.FL, hasAltitude = true)
+                assertEquals("FL350", altFl)
+                assertEquals("", unitFl)
+
+                assertEquals("009°", AviationMath.formatHeadingDegrees(9.2))
+                assertEquals("01:01:01", AviationMath.formatDurationHms(3661L))
+                assertEquals("12:30", AviationMath.formatClockForZone(epoch, "America/New_York", -300))
+            }
+        } finally {
+            Locale.setDefault(prev)
+        }
     }
 
     @Test
@@ -79,5 +476,16 @@ class AviationMathTest {
             currentPhase = FlightPhase.CRUISE
         )
         assertEquals(FlightPhase.CRUISE, slowAirborne)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun loadEgm96Grid(): Array<DoubleArray> {
+        val raw = resolveAssetFile("egm96_grid.json").readText(Charsets.UTF_8)
+        val root = StrictJsonParser.parseObject(raw)
+        val rows = root["values"] as List<Any?>
+        return Array(rows.size) { r ->
+            val row = rows[r] as List<Any?>
+            DoubleArray(row.size) { c -> (row[c] as Number).toDouble() }
+        }
     }
 }

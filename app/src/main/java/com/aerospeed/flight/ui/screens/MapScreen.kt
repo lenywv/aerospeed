@@ -1616,7 +1616,7 @@ fun MapScreen(telemetry: TelemetryState) {
 
                 val attribution = when {
                     layerMode == MapLayerMode.DARK_TILES && mapStatus.darkTileCount > 0 ->
-                        "© CARTO • © OpenStreetMap contributors"
+                        "Tiles © Esri, HERE, Garmin, OpenStreetMap contributors"
                     layerMode == MapLayerMode.SATELLITE && mapStatus.satTileCount > 0 ->
                         "Imagery © Esri, Maxar, Earthstar Geographics"
                     else -> "Vector base • Natural Earth"
@@ -1905,7 +1905,7 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
 
                 Text(
-                    text = "Map sources: Natural Earth (vector base), © CARTO & © OpenStreetMap contributors (Dark tiles), Imagery © Esri, Maxar, Earthstar Geographics (Satellite tiles).",
+                    text = "Map sources: Natural Earth (vector base), Esri Dark Gray Canvas © Esri, HERE, Garmin, OpenStreetMap contributors (Dark tiles), Imagery © Esri, Maxar, Earthstar Geographics (Satellite tiles).",
                     fontSize = 10.sp,
                     color = colors.textMuted.copy(alpha = 0.85f)
                 )

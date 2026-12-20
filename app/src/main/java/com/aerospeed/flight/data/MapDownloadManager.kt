@@ -40,7 +40,7 @@ import kotlin.math.*
  * Handles on-demand offline map downloads so the APK stays tiny:
  * 1. HD World Vector Pack (Natural Earth 50m coastlines, country borders, lakes, ~1,200 cities)
  *    downloaded once on Wi-Fi and compacted into filesDir/maps/.
- * 2. Route Corridor & Regional Offline Tile Packs (Carto Dark / Esri Satellite)
+ * 2. Route Corridor & Regional Offline Tile Packs (Esri Dark Gray / Esri Satellite)
  *    saved into filesDir/tiles/ with dense corridor sampling (no Z7-Z10 gaps!).
  */
 class MapDownloadManager(
@@ -109,7 +109,9 @@ class MapDownloadManager(
         private const val MAX_REDIRECTS = 3
         private const val MAX_DISK_TILE_BYTES = 100L * 1024L * 1024L
         private const val TARGET_DISK_TILE_BYTES = 85L * 1024L * 1024L
-        private val CARTO_SHARDS = arrayOf("a", "b", "c", "d")
+        private const val DARK_LAYER_KEY = "dark_v2"
+        private const val LEGACY_DARK_LAYER_KEY = "dark"
+        private const val SAT_LAYER_KEY = "sat"
         private val HD_VECTOR_FILENAMES = listOf(
             "hd_land_50m.json",
             "hd_borders_50m.json",
@@ -120,11 +122,21 @@ class MapDownloadManager(
             "raw.githubusercontent.com",
             "assets.science.nasa.gov",
             "server.arcgisonline.com",
-            "a.basemaps.cartocdn.com",
-            "b.basemaps.cartocdn.com",
-            "c.basemaps.cartocdn.com",
-            "d.basemaps.cartocdn.com"
+            "services.arcgisonline.com"
         )
+    }
+
+    init {
+        downloadScope.launch {
+            purgeLegacyDarkTilesIfPresent()
+        }
+    }
+
+    private fun purgeLegacyDarkTilesIfPresent() {
+        val legacyDir = File(tilesDir, LEGACY_DARK_LAYER_KEY)
+        if (legacyDir.exists()) {
+            runCatching { legacyDir.deleteRecursively() }
+        }
     }
 
     private data class FetchResult(
@@ -148,11 +160,12 @@ class MapDownloadManager(
     }
 
     fun refreshStatus() {
+        purgeLegacyDarkTilesIfPresent()
         val hdBytes = assets.hdPackSizeBytes()
         val globeReady = hasGlobePack()
         val globeBytes = globePackSizeBytes()
-        val (darkCount, darkBytes) = scanTileLayer("dark")
-        val (satCount, satBytes) = scanTileLayer("sat")
+        val (darkCount, darkBytes) = scanTileLayer(DARK_LAYER_KEY)
+        val (satCount, satBytes) = scanTileLayer(SAT_LAYER_KEY)
         _status.update {
             it.copy(
                 hasHdVectorPack = assets.hasHdPack,
@@ -467,7 +480,7 @@ class MapDownloadManager(
         maxZoom: Int = 7
     ) = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
-            val tileLayerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
+            val tileLayerKey = if (layer == MapLayerMode.SATELLITE) SAT_LAYER_KEY else DARK_LAYER_KEY
             val totalDistKm = AviationMath.haversineMeters(dep.lat, dep.lon, arr.lat, arr.lon) / 1000.0
 
             val maxAbsLat = max(abs(dep.lat), abs(arr.lat)).coerceAtMost(80.0)
@@ -512,7 +525,7 @@ class MapDownloadManager(
         spanLonDeg: Double
     ) = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
-            val tileLayerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
+            val tileLayerKey = if (layer == MapLayerMode.SATELLITE) SAT_LAYER_KEY else DARK_LAYER_KEY
             val safeCenterLat = if (centerLat.isFinite()) centerLat.coerceIn(-85.0, 85.0) else 0.0
             val safeCenterLon = if (centerLon.isFinite()) centerLon else 0.0
             val safeSpanLat = if (spanLatDeg.isFinite()) spanLatDeg.coerceIn(0.1, 160.0) else 10.0
@@ -586,11 +599,10 @@ class MapDownloadManager(
                     ok++
                 } else {
                     try {
-                        val urlStr = if (layerKey == "sat") {
+                        val urlStr = if (layerKey == SAT_LAYER_KEY) {
                             "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
                         } else {
-                            val shard = CARTO_SHARDS[(x + y) and 3]
-                            "https://$shard.basemaps.cartocdn.com/dark_all/$z/$x/$y.png"
+                            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/$z/$y/$x"
                         }
                         var attempt = 0
                         var tileRateLimited = false
@@ -709,15 +721,16 @@ class MapDownloadManager(
             cacheGeneration.incrementAndGet()
             val message = when (layer) {
                 MapLayerMode.DARK_TILES -> {
-                    val dir = File(tilesDir, "dark")
+                    val dir = File(tilesDir, DARK_LAYER_KEY)
                     if (dir.exists()) dir.deleteRecursively()
-                    evictLayerFromMemory("dark/")
+                    purgeLegacyDarkTilesIfPresent()
+                    evictLayerFromMemory("$DARK_LAYER_KEY/")
                     "Cleared cached Dark Map tiles."
                 }
                 MapLayerMode.SATELLITE -> {
-                    val dir = File(tilesDir, "sat")
+                    val dir = File(tilesDir, SAT_LAYER_KEY)
                     if (dir.exists()) dir.deleteRecursively()
-                    evictLayerFromMemory("sat/")
+                    evictLayerFromMemory("$SAT_LAYER_KEY/")
                     "Cleared cached Satellite tiles."
                 }
                 null, MapLayerMode.VECTOR, MapLayerMode.GLOBE -> {
@@ -790,7 +803,7 @@ class MapDownloadManager(
 
     /** Non-blocking tile lookup safe to call from Compose Canvas. Decodes off the UI thread. */
     fun getCachedTileBitmap(layer: MapLayerMode, z: Int, x: Int, y: Int): Bitmap? {
-        val layerKey = if (layer == MapLayerMode.SATELLITE) "sat" else "dark"
+        val layerKey = if (layer == MapLayerMode.SATELLITE) SAT_LAYER_KEY else DARK_LAYER_KEY
         val memKey = "$layerKey/$z/$x/$y"
         tileMemCache.get(memKey)?.let { return it }
         if (missingTiles.get(memKey) != null) return null

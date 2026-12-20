@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer instrument ring -->
+    <path
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:pathData="M54,26.5 A27.5,27.5 0 1,0 54,81.5 A27.5,27.5 0 1,0 54,26.5 Z" />
+    <!-- Swept-back jet silhouette -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54.00,32.27 L56.16,43.06 L75.47,53.19 L75.47,57.91 L56.56,53.87 L56.56,66.69 L62.64,71.42 L62.64,75.47 L54.00,73.17 L45.36,75.47 L45.36,71.42 L51.44,66.69 L51.44,53.87 L32.53,57.91 L32.53,53.19 L51.84,43.06 Z" />
+</vector>

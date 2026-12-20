@@ -4,11 +4,30 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Outer radar/instrument ring -->
     <path
-        android:strokeColor="#00E5FF"
-        android:strokeWidth="2.4"
-        android:pathData="M54,20 A34,34 0 1,0 54,88 A34,34 0 1,0 54,20 Z" />
+        android:strokeColor="#CC00E5FF"
+        android:strokeWidth="1.35"
+        android:pathData="M54,26.5 A27.5,27.5 0 1,0 54,81.5 A27.5,27.5 0 1,0 54,26.5 Z" />
+    <!-- Inner dashed electric-blue ring (24 evenly spaced 8° arcs, split across two paths) -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,28 L57.5,43 L80,55 L80,61 L58,56 L58,71 L65,77 L65,81.5 L54,78.5 L43,81.5 L43,77 L50,71 L50,56 L28,61 L28,55 L50.5,43 Z" />
+        android:strokeColor="#990077FF"
+        android:strokeWidth="0.9"
+        android:strokeLineCap="round"
+        android:pathData="M73.00,54.00 A19,19 0 0,1 72.82,56.64 M72.35,58.92 A19,19 0 0,1 71.49,61.42 M70.45,63.50 A19,19 0 0,1 68.97,65.70 M67.44,67.44 A19,19 0 0,1 65.43,69.17 M63.50,70.45 A19,19 0 0,1 61.12,71.62 M58.92,72.35 A19,19 0 0,1 56.32,72.86 M54.00,73.00 A19,19 0 0,1 51.36,72.82 M49.08,72.35 A19,19 0 0,1 46.58,71.49 M44.50,70.45 A19,19 0 0,1 42.30,68.97 M40.56,67.44 A19,19 0 0,1 38.83,65.43 M37.55,63.50 A19,19 0 0,1 36.38,61.12 M35.65,58.92 A19,19 0 0,1 35.14,56.32" />
+    <path
+        android:strokeColor="#990077FF"
+        android:strokeWidth="0.9"
+        android:strokeLineCap="round"
+        android:pathData="M35.00,54.00 A19,19 0 0,1 35.18,51.36 M35.65,49.08 A19,19 0 0,1 36.51,46.58 M37.55,44.50 A19,19 0 0,1 39.03,42.30 M40.56,40.56 A19,19 0 0,1 42.57,38.83 M44.50,37.55 A19,19 0 0,1 46.88,36.38 M49.08,35.65 A19,19 0 0,1 51.68,35.14 M54.00,35.00 A19,19 0 0,1 56.64,35.18 M58.92,35.65 A19,19 0 0,1 61.42,36.51 M63.50,37.55 A19,19 0 0,1 65.70,39.03 M67.44,40.56 A19,19 0 0,1 69.17,42.57 M70.45,44.50 A19,19 0 0,1 71.62,46.88 M72.35,49.08 A19,19 0 0,1 72.86,51.68" />
+    <!-- Subtle cyan halo behind swept jet silhouette -->
+    <path
+        android:strokeColor="#4000E5FF"
+        android:strokeWidth="1.2"
+        android:strokeLineJoin="round"
+        android:pathData="M54.00,32.27 L56.16,43.06 L75.47,53.19 L75.47,57.91 L56.56,53.87 L56.56,66.69 L62.64,71.42 L62.64,75.47 L54.00,73.17 L45.36,75.47 L45.36,71.42 L51.44,66.69 L51.44,53.87 L32.53,57.91 L32.53,53.19 L51.84,43.06 Z" />
+    <!-- Crisp swept-back jet silhouette -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54.00,32.27 L56.16,43.06 L75.47,53.19 L75.47,57.91 L56.56,53.87 L56.56,66.69 L62.64,71.42 L62.64,75.47 L54.00,73.17 L45.36,75.47 L45.36,71.42 L51.44,66.69 L51.44,53.87 L32.53,57.91 L32.53,53.19 L51.84,43.06 Z" />
 </vector>

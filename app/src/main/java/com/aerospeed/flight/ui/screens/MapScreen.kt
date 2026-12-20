@@ -53,6 +53,10 @@ import androidx.compose.ui.unit.sp
 import com.aerospeed.flight.data.*
 import com.aerospeed.flight.service.TelemetryStore
 import com.aerospeed.flight.ui.components.AirportPickerSheet
+import com.aerospeed.flight.ui.globe.GlobeController
+import com.aerospeed.flight.ui.globe.GlobeRenderSnapshot
+import com.aerospeed.flight.ui.globe.GlobeRenderer
+import com.aerospeed.flight.ui.globe.GlobeView
 import com.aerospeed.flight.ui.theme.LocalCockpitColors
 import com.aerospeed.flight.ui.theme.monoStyle
 import kotlinx.coroutines.CancellationException
@@ -115,11 +119,13 @@ fun MapScreen(telemetry: TelemetryState) {
 
     val mapStatus by TelemetryStore.maps.status.collectAsState()
     val tileRevision by TelemetryStore.maps.tileRevision.collectAsState()
+    val globePackRevision by TelemetryStore.maps.globePackRevision.collectAsState()
     val assetsRevision by TelemetryStore.assets.assetsRevision.collectAsState()
     val uiState by TelemetryStore.mapUiState.collectAsState()
     val viewingSaved by TelemetryStore.viewingSavedFlight.collectAsState()
 
     var showDownloadSheet by remember { mutableStateOf(false) }
+    var confirmClearGlobePack by remember { mutableStateOf(false) }
     var confirmClearHdPack by remember { mutableStateOf(false) }
     var confirmClearTiles by remember { mutableStateOf(false) }
     var pendingClearTileLayer by remember { mutableStateOf<MapLayerMode?>(null) }
@@ -173,6 +179,22 @@ fun MapScreen(telemetry: TelemetryState) {
     var localCenterY by remember { mutableDoubleStateOf(uiState.centerY) }
     var localZoom by remember { mutableDoubleStateOf(uiState.zoomLevel) }
     var localFollowPlane by remember { mutableStateOf(uiState.followPlane) }
+
+    val globeController = remember {
+        GlobeController(
+            initialLatDeg = AviationMath.mercatorYToLat(uiState.centerY),
+            initialLonDeg = AviationMath.mercatorXToLon(wrapMercatorX(uiState.centerX))
+        )
+    }
+
+    LaunchedEffect(layerMode) {
+        if (layerMode == MapLayerMode.GLOBE) {
+            globeController.centerOn(
+                latDeg = AviationMath.mercatorYToLat(localCenterY),
+                lonDeg = AviationMath.mercatorXToLon(wrapMercatorX(localCenterX))
+            )
+        }
+    }
 
     val zoomAnim = remember { Animatable(uiState.zoomLevel.toFloat()) }
     val transitionAnim = remember { Animatable(0f) }
@@ -469,14 +491,19 @@ fun MapScreen(telemetry: TelemetryState) {
     val labelRectPool = remember { Array(64) { RectF() } }
 
     // Refresh astronomical subsolar point once per minute rather than per-frame
-    val subsolar by produceState(initialValue = AviationMath.subsolarPoint(System.currentTimeMillis())) {
+    val subsolarState by produceState(
+        initialValue = System.currentTimeMillis() to AviationMath.subsolarPoint(System.currentTimeMillis())
+    ) {
         while (true) {
-            value = AviationMath.subsolarPoint(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            value = now to AviationMath.subsolarPoint(now)
             delay(60_000L)
         }
     }
+    val subsolarEpochMs = subsolarState.first
+    val subsolar = subsolarState.second
 
-    LaunchedEffect(viewingSaved?.flight?.id, canvasSize) {
+    LaunchedEffect(viewingSaved?.flight?.id, canvasSize, layerMode) {
         val saved = viewingSaved
         if (saved == null) {
             lastFittedSavedFlightId = null
@@ -498,7 +525,11 @@ fun MapScreen(telemetry: TelemetryState) {
                 else -> emptyList()
             }
             if (fitPts.isNotEmpty()) {
-                fitLatLonPointsToCamera(fitPts, durationMs = 380)
+                if (layerMode == MapLayerMode.GLOBE) {
+                    globeController.fitPoints(fitPts)
+                } else {
+                    fitLatLonPointsToCamera(fitPts, durationMs = 380)
+                }
             }
         }
     }
@@ -510,7 +541,8 @@ fun MapScreen(telemetry: TelemetryState) {
         telemetry.isSimulating,
         telemetry.depAirport,
         localFollowPlane,
-        viewingSaved
+        viewingSaved,
+        layerMode
     ) {
         if (!localFollowPlane || viewingSaved != null) return@LaunchedEffect
         val target = when {
@@ -521,6 +553,9 @@ fun MapScreen(telemetry: TelemetryState) {
         if (target != null && activeAnimJob == null) {
             localCenterX = wrapMercatorX(AviationMath.lonToMercatorX(target.first))
             localCenterY = AviationMath.latToMercatorY(target.second).coerceIn(0.05, 0.95)
+            if (layerMode == MapLayerMode.GLOBE) {
+                globeController.centerOn(target.second, target.first)
+            }
             syncCameraToStore()
         }
     }
@@ -530,12 +565,47 @@ fun MapScreen(telemetry: TelemetryState) {
         MapLayerMode.DARK_TILES -> mapStatus.darkTileCount
         MapLayerMode.SATELLITE -> mapStatus.satTileCount
     }
-    val showEmptyLayerBanner = (layerMode == MapLayerMode.DARK_TILES || layerMode == MapLayerMode.SATELLITE) &&
-        activeLayerTileCount == 0 &&
-        !mapStatus.isDownloading
     val hasRoute = telemetry.depAirport != null && telemetry.arrAirport != null
 
+    val globeSnapshot = if (layerMode == MapLayerMode.GLOBE) {
+        GlobeRenderSnapshot(
+            showTerminator = showTerminator,
+            hasGlobePack = mapStatus.hasGlobePack,
+            globePackRevision = globePackRevision,
+            assetsRevision = assetsRevision,
+            subsolarEpochMs = subsolarEpochMs,
+            routeArc = if (viewingSaved != null) savedRouteArc else telemetry.routeArc,
+            liveTrail = telemetry.liveTrail,
+            savedTrack = viewingSaved?.points ?: emptyList(),
+            isViewingSaved = viewingSaved != null,
+            drArc = drArc,
+            isEstimated = telemetry.isEstimated,
+            hasAircraftFix = telemetry.hasFix || telemetry.isSimulating,
+            aircraftLat = telemetry.lat,
+            aircraftLon = telemetry.lon,
+            aircraftAltM = if (telemetry.hasAltitude) telemetry.activeAltM else 0.0,
+            depAirport = if (viewingSaved != null) viewingSaved?.depAirport else telemetry.depAirport,
+            arrAirport = if (viewingSaved != null) viewingSaved?.arrAirport else telemetry.arrAirport,
+            accentArgb = colors.accent.toArgb(),
+            amberArgb = colors.amber.toArgb(),
+            greenArgb = colors.green.toArgb(),
+            redArgb = colors.red.toArgb()
+        )
+    } else {
+        null
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(colors.ocean)) {
+        if (layerMode == MapLayerMode.GLOBE && globeSnapshot != null) {
+            GlobeView(
+                snapshot = globeSnapshot,
+                controller = globeController,
+                onManualPan = { localFollowPlane = false },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { canvasSize = it }
+            )
+        } else {
         // Main Web Mercator Canvas
         Canvas(
             modifier = Modifier
@@ -1163,6 +1233,7 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
             }
         }
+        }
 
         // Top Floating Map Controls Bar + Optional Saved Flight Banner (>= 44.dp touch targets, clean on 360dp widths)
         Column(
@@ -1321,8 +1392,16 @@ fun MapScreen(telemetry: TelemetryState) {
         }
 
         // Right-Side Floating Zoom, Fit Route & Recenter Controls
-        val canZoomIn = localZoom < maxZoom - 0.01
-        val canZoomOut = localZoom > minZoom + 0.01
+        val canZoomIn = if (layerMode == MapLayerMode.GLOBE) {
+            globeController.distance > GlobeRenderer.MIN_CAM_DIST + 0.02f
+        } else {
+            localZoom < maxZoom - 0.01
+        }
+        val canZoomOut = if (layerMode == MapLayerMode.GLOBE) {
+            globeController.distance < GlobeRenderer.MAX_CAM_DIST - 0.02f
+        } else {
+            localZoom > minZoom + 0.01
+        }
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -1330,26 +1409,34 @@ fun MapScreen(telemetry: TelemetryState) {
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             MapFab(icon = Icons.Default.Add, desc = "Zoom in", enabled = canZoomIn) {
-                animateZoomAnchored(
-                    delta = 1.0,
-                    anchorX = currentCanvasSize.width / 2f,
-                    anchorY = currentCanvasSize.height / 2f,
-                    durationMs = 220,
-                    easing = LinearOutSlowInEasing,
-                    keepAnchor = false,
-                    stackOnActiveTarget = true
-                )
+                if (layerMode == MapLayerMode.GLOBE) {
+                    globeController.zoomStep(1f)
+                } else {
+                    animateZoomAnchored(
+                        delta = 1.0,
+                        anchorX = currentCanvasSize.width / 2f,
+                        anchorY = currentCanvasSize.height / 2f,
+                        durationMs = 220,
+                        easing = LinearOutSlowInEasing,
+                        keepAnchor = false,
+                        stackOnActiveTarget = true
+                    )
+                }
             }
             MapFab(icon = Icons.Default.Remove, desc = "Zoom out", enabled = canZoomOut) {
-                animateZoomAnchored(
-                    delta = -1.0,
-                    anchorX = currentCanvasSize.width / 2f,
-                    anchorY = currentCanvasSize.height / 2f,
-                    durationMs = 220,
-                    easing = LinearOutSlowInEasing,
-                    keepAnchor = false,
-                    stackOnActiveTarget = true
-                )
+                if (layerMode == MapLayerMode.GLOBE) {
+                    globeController.zoomStep(-1f)
+                } else {
+                    animateZoomAnchored(
+                        delta = -1.0,
+                        anchorX = currentCanvasSize.width / 2f,
+                        anchorY = currentCanvasSize.height / 2f,
+                        durationMs = 220,
+                        easing = LinearOutSlowInEasing,
+                        keepAnchor = false,
+                        stackOnActiveTarget = true
+                    )
+                }
             }
             val fitTargets: List<Pair<Double, Double>> = viewingSaved?.let { saved ->
                 when {
@@ -1361,7 +1448,12 @@ fun MapScreen(telemetry: TelemetryState) {
             val canFit = if (viewingSaved != null) fitTargets.isNotEmpty() else fitTargets.size >= 2
             if (canFit) {
                 MapFab(icon = Icons.Default.ZoomOutMap, desc = "Fit route") {
-                    fitLatLonPointsToCamera(fitTargets, durationMs = 420)
+                    if (layerMode == MapLayerMode.GLOBE) {
+                        localFollowPlane = false
+                        globeController.fitPoints(fitTargets)
+                    } else {
+                        fitLatLonPointsToCamera(fitTargets, durationMs = 420)
+                    }
                 }
             }
             if (viewingSaved == null) {
@@ -1377,12 +1469,17 @@ fun MapScreen(telemetry: TelemetryState) {
                         else -> null
                     }
                     if (target != null) {
-                        animatePanAndZoom(
-                            targetCx = AviationMath.lonToMercatorX(target.first),
-                            targetCy = AviationMath.latToMercatorY(target.second),
-                            targetZoom = localZoom,
-                            durationMs = 300
-                        )
+                        if (layerMode == MapLayerMode.GLOBE) {
+                            globeController.centerOn(target.second, target.first)
+                            syncCameraToStore()
+                        } else {
+                            animatePanAndZoom(
+                                targetCx = AviationMath.lonToMercatorX(target.first),
+                                targetCy = AviationMath.latToMercatorY(target.second),
+                                targetZoom = localZoom,
+                                durationMs = 300
+                            )
+                        }
                     } else {
                         syncCameraToStore()
                     }
@@ -1390,7 +1487,7 @@ fun MapScreen(telemetry: TelemetryState) {
             }
         }
 
-        // Bottom Overlay Stack: Live Download Chip / Empty-Layer Callout / Status Strip
+        // Bottom Overlay Stack: Live Download Progress / Contextual One-Tap Download Pill / Status Strip
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1398,117 +1495,124 @@ fun MapScreen(telemetry: TelemetryState) {
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (mapStatus.isDownloading && !showDownloadSheet) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surface.copy(alpha = 0.95f))
-                        .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                        .clickable { showDownloadSheet = true }
-                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(
-                        progress = { mapStatus.downloadProgress },
-                        modifier = Modifier.size(18.dp),
-                        color = colors.green,
-                        trackColor = colors.bg,
-                        strokeWidth = 2.5.dp
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = mapStatus.downloadLabel.ifBlank { "Downloading map pack..." },
-                            style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${(mapStatus.downloadProgress * 100f).roundToInt()}% • Tap to view",
-                            style = monoStyle(9.sp, FontWeight.Normal, colors.textMuted),
-                            maxLines = 1
-                        )
-                    }
-                    TextButton(
-                        onClick = { TelemetryStore.maps.cancelDownloads() },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                    ) {
-                        Text("CANCEL", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber))
-                    }
-                }
-            }
-
-            if (showEmptyLayerBanner) {
+            if (mapStatus.isDownloading) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surface.copy(alpha = 0.94f))
-                        .border(1.dp, colors.amber.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                        .background(colors.surface.copy(alpha = 0.96f))
+                        .border(1.dp, colors.accent.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                        .clickable { showDownloadSheet = true }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "NO ${layerMode.label} TILES CACHED",
-                            style = monoStyle(11.sp, FontWeight.ExtraBold, colors.amber),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "Showing offline vector base until downloaded.",
-                            fontSize = 11.sp,
-                            color = colors.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (hasRoute) {
-                            Button(
-                                onClick = {
-                                    TelemetryStore.maps.startRouteCorridorDownload(
+                        Text(
+                            text = mapStatus.downloadLabel.ifBlank { "Downloading map pack..." },
+                            style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${(mapStatus.downloadProgress * 100f).roundToInt()}%",
+                            style = monoStyle(10.sp, FontWeight.ExtraBold, colors.green),
+                            maxLines = 1
+                        )
+                        IconButton(
+                            onClick = { TelemetryStore.maps.cancelDownloads() },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Cancel download",
+                                tint = colors.amber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { mapStatus.downloadProgress },
+                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                        color = colors.green,
+                        trackColor = colors.bg
+                    )
+                }
+            } else {
+                // One-tap contextual offline download action directly on the Map screen
+                val showGlobeDownload = layerMode == MapLayerMode.GLOBE && !mapStatus.hasGlobePack
+                val showVectorDownload = layerMode == MapLayerMode.VECTOR && !mapStatus.hasHdVectorPack
+                val showTileDownload =
+                    (layerMode == MapLayerMode.DARK_TILES || layerMode == MapLayerMode.SATELLITE) &&
+                        activeLayerTileCount == 0
+
+                if (showGlobeDownload || showVectorDownload || showTileDownload) {
+                    val primaryLabel = when {
+                        showGlobeDownload -> "Download 3D Globe (~3.5 MB)"
+                        showVectorDownload -> "Download HD Borders & Cities (~4.5 MB)"
+                        hasRoute -> "Download Route Offline"
+                        else -> "Download Area Offline"
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface.copy(alpha = 0.94f))
+                            .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                when {
+                                    showGlobeDownload -> TelemetryStore.maps.startGlobePackDownload()
+                                    showVectorDownload -> TelemetryStore.maps.startHdWorldVectorDownload()
+                                    hasRoute -> TelemetryStore.maps.startRouteCorridorDownload(
                                         telemetry.depAirport!!,
                                         telemetry.arrAirport!!,
                                         layerMode
                                     )
-                                },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
-                            ) {
-                                Text("DOWNLOAD ROUTE", style = monoStyle(10.sp, FontWeight.ExtraBold), maxLines = 1)
+                                    else -> triggerViewportDownload(layerMode)
+                                }
                             }
-                            OutlinedButton(
-                                onClick = { triggerViewportDownload(layerMode) },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
-                            ) {
-                                Text("DOWNLOAD AREA", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent), maxLines = 1)
-                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudDownload,
+                            contentDescription = null,
+                            tint = colors.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = primaryLabel,
+                            style = monoStyle(11.sp, FontWeight.ExtraBold, colors.textPrimary),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (showTileDownload && !hasRoute) {
+                            Text(
+                                text = "SET ROUTE",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable {
+                                        pendingDepAirport = null
+                                        routePickerStep = "DEP"
+                                    }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
                         } else {
-                            Button(
-                                onClick = { triggerViewportDownload(layerMode) },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
-                            ) {
-                                Text("DOWNLOAD THIS AREA", style = monoStyle(10.sp, FontWeight.ExtraBold), maxLines = 1)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    pendingDepAirport = null
-                                    routePickerStep = "DEP"
-                                },
-                                modifier = Modifier.heightIn(min = 40.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text("SET ROUTE", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent), maxLines = 1)
-                            }
+                            Text(
+                                text = "GET",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold, Color.Black),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(colors.accent)
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
                         }
                     }
                 }
@@ -1534,7 +1638,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         MapLayerMode.VECTOR -> "$baseStr • Z${String.format(Locale.US, "%.1f", localZoom)}"
                         MapLayerMode.GLOBE -> {
                             val globeStr = if (mapStatus.hasGlobePack) "3D GLOBE HD" else "3D GLOBE"
-                            "$globeStr • Z${String.format(Locale.US, "%.1f", localZoom)}"
+                            "$globeStr • ${String.format(Locale.US, "%.1fx", GlobeRenderer.MAX_CAM_DIST / globeController.distance)}"
                         }
                         MapLayerMode.DARK_TILES, MapLayerMode.SATELLITE ->
                             "${layerMode.label} ($activeLayerTileCount TILES) • Z${String.format(Locale.US, "%.1f", localZoom)}"
@@ -1615,6 +1719,10 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
 
                 val attribution = when {
+                    layerMode == MapLayerMode.GLOBE && mapStatus.hasGlobePack ->
+                        "NASA Blue Marble • GEBCO • Black Marble • Natural Earth"
+                    layerMode == MapLayerMode.GLOBE ->
+                        "Natural Earth 3D Vector Globe"
                     layerMode == MapLayerMode.DARK_TILES && mapStatus.darkTileCount > 0 ->
                         "Tiles © Esri, HERE, Garmin, OpenStreetMap contributors"
                     layerMode == MapLayerMode.SATELLITE && mapStatus.satTileCount > 0 ->
@@ -1648,17 +1756,52 @@ fun MapScreen(telemetry: TelemetryState) {
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    "OFFLINE MAP PACKS (DOWNLOAD ON WI-FI)",
+                    "OFFLINE MAP PACKS",
                     style = monoStyle(12.sp, FontWeight.ExtraBold, colors.accent),
                     letterSpacing = 1.sp
                 )
                 Text(
-                    "AeroSpeed ships with a tiny 76 KB world map to keep the APK small. Download HD maps into phone storage once for permanent 100% offline flight maps.",
+                    "Download once on Wi-Fi for permanent 100% offline flight maps.",
                     fontSize = 12.sp,
                     color = colors.textMuted
                 )
 
-                // Pack 1: HD 50m World Vector Pack
+                if (mapStatus.isDownloading) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                mapStatus.downloadLabel,
+                                style = monoStyle(11.sp, FontWeight.Bold, colors.accent),
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            TextButton(onClick = { TelemetryStore.maps.cancelDownloads() }) {
+                                Text("CANCEL", style = monoStyle(11.sp, FontWeight.Bold, colors.amber))
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { mapStatus.downloadProgress },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                            color = colors.green,
+                            trackColor = colors.bg
+                        )
+                    }
+                } else if (mapStatus.lastMessage.isNotBlank()) {
+                    val msgLower = mapStatus.lastMessage.lowercase(Locale.US)
+                    val msgColor = when {
+                        msgLower.contains("failed") || msgLower.contains("error") -> colors.red
+                        msgLower.contains("cancel") || msgLower.contains("rate-limit") || msgLower.contains("cleared") -> colors.amber
+                        else -> colors.green
+                    }
+                    Text(mapStatus.lastMessage, style = monoStyle(11.sp, FontWeight.Bold, msgColor))
+                }
+
+                // 1. 3D Globe Pack (~3.5 MB) — right at the top!
                 CockpitCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1666,18 +1809,89 @@ fun MapScreen(telemetry: TelemetryState) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("HD 50m World Vector Map", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text("3D Globe Pack (~3.5 MB)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text(
-                                "Sharp coastlines, country borders, lakes & 1,200+ cities (~1.8 MB on disk)",
+                                "NASA Blue Marble + GEBCO 3D Elevation + Black Marble Night Lights",
+                                fontSize = 11.sp,
+                                color = colors.textMuted
+                            )
+                        }
+                        if (mapStatus.hasGlobePack) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    "READY",
+                                    style = monoStyle(9.sp, FontWeight.ExtraBold, Color.Black),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.green)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                                Text(
+                                    String.format(Locale.US, "%.1f MB", mapStatus.globePackSizeMb),
+                                    style = monoStyle(10.sp, FontWeight.Bold, colors.green)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.GLOBE) }
+                                TelemetryStore.maps.startGlobePackDownload()
+                            },
+                            enabled = !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
+                        ) {
+                            Text(
+                                if (mapStatus.hasGlobePack) "RE-DOWNLOAD 3D GLOBE" else "DOWNLOAD",
+                                style = monoStyle(11.sp, FontWeight.ExtraBold)
+                            )
+                        }
+                        if (mapStatus.hasGlobePack) {
+                            OutlinedButton(
+                                onClick = { confirmClearGlobePack = true },
+                                enabled = !mapStatus.isDownloading
+                            ) {
+                                Text("CLEAR", style = monoStyle(11.sp, FontWeight.Bold, colors.red))
+                            }
+                        }
+                    }
+                }
+
+                // 2. HD World Borders & Cities (~4.5 MB)
+                CockpitCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("HD World Borders & Cities (~4.5 MB)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(
+                                "50m coastlines, country borders, lakes & 1,200+ world cities",
                                 fontSize = 11.sp,
                                 color = colors.textMuted
                             )
                         }
                         if (mapStatus.hasHdVectorPack) {
-                            Text(
-                                String.format(Locale.US, "%.1f MB", mapStatus.hdVectorSizeMb),
-                                style = monoStyle(11.sp, FontWeight.Bold, colors.green)
-                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    "READY",
+                                    style = monoStyle(9.sp, FontWeight.ExtraBold, Color.Black),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.green)
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                                Text(
+                                    String.format(Locale.US, "%.1f MB", mapStatus.hdVectorSizeMb),
+                                    style = monoStyle(10.sp, FontWeight.Bold, colors.green)
+                                )
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
@@ -1689,7 +1903,7 @@ fun MapScreen(telemetry: TelemetryState) {
                             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = Color.Black)
                         ) {
                             Text(
-                                if (mapStatus.hasHdVectorPack) "RE-DOWNLOAD HD PACK" else "DOWNLOAD HD WORLD",
+                                if (mapStatus.hasHdVectorPack) "RE-DOWNLOAD HD PACK" else "DOWNLOAD",
                                 style = monoStyle(11.sp, FontWeight.ExtraBold)
                             )
                         }
@@ -1704,9 +1918,94 @@ fun MapScreen(telemetry: TelemetryState) {
                     }
                 }
 
-                // Cached Tile Storage Breakdown (per-layer)
+                // 3. Route Corridor & Current View Tiles (Dark Map / Satellite)
                 CockpitCard {
-                    Text("Cached Raster Tiles", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Route Corridor & View Tiles (Z3–Z7)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(
+                                if (hasRoute) {
+                                    "Route ${telemetry.depAirport!!.code} → ${telemetry.arrAirport!!.code} or current map view"
+                                } else {
+                                    "Cache Dark Map or Satellite tiles for the current view or a flight route"
+                                },
+                                fontSize = 11.sp,
+                                color = colors.textMuted
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                showDownloadSheet = false
+                                pendingDepAirport = null
+                                routePickerStep = "DEP"
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                if (hasRoute) "CHANGE ROUTE" else "SET ROUTE",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (hasRoute) {
+                                    TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.DARK_TILES) }
+                                    TelemetryStore.maps.startRouteCorridorDownload(
+                                        telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.DARK_TILES
+                                    )
+                                }
+                            },
+                            enabled = hasRoute && !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
+                        ) {
+                            Text("DARK ROUTE", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                        }
+                        Button(
+                            onClick = {
+                                if (hasRoute) {
+                                    TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.SATELLITE) }
+                                    TelemetryStore.maps.startRouteCorridorDownload(
+                                        telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.SATELLITE
+                                    )
+                                }
+                            },
+                            enabled = hasRoute && !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
+                        ) {
+                            Text("SAT ROUTE", style = monoStyle(10.sp, FontWeight.ExtraBold))
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { triggerViewportDownload(MapLayerMode.DARK_TILES) },
+                            enabled = !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("DARK VIEW", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent))
+                        }
+                        OutlinedButton(
+                            onClick = { triggerViewportDownload(MapLayerMode.SATELLITE) },
+                            enabled = !mapStatus.isDownloading,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("SAT VIEW", style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent))
+                        }
+                    }
+                }
+
+                // 4. Storage Summary & Clear Actions
+                CockpitCard {
+                    Text("Offline Storage Summary", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1714,7 +2013,7 @@ fun MapScreen(telemetry: TelemetryState) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            "Dark: ${mapStatus.darkTileCount} tiles (${String.format(Locale.US, "%.1f", mapStatus.darkTileSizeMb)} MB)",
+                            "Dark Map: ${mapStatus.darkTileCount} tiles (${String.format(Locale.US, "%.1f", mapStatus.darkTileSizeMb)} MB)",
                             style = monoStyle(11.sp, FontWeight.Bold, if (mapStatus.darkTileCount > 0) colors.accent else colors.textMuted),
                             modifier = Modifier.weight(1f)
                         )
@@ -1765,147 +2064,15 @@ fun MapScreen(telemetry: TelemetryState) {
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                "CLEAR ALL (${mapStatus.cachedTileCount} TILES • ${String.format(Locale.US, "%.1f", mapStatus.cachedTileSizeMb)} MB)",
+                                "CLEAR ALL TILES (${mapStatus.cachedTileCount} • ${String.format(Locale.US, "%.1f", mapStatus.cachedTileSizeMb)} MB)",
                                 style = monoStyle(10.sp, FontWeight.Bold, colors.red)
                             )
                         }
                     }
                 }
 
-                // Pack 2: Download Current Viewport Area (no route required!)
-                CockpitCard {
-                    Text("DOWNLOAD THIS AREA (Z3–Z7, ≤250 TILES)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    Text(
-                        "Cache Dark or Satellite imagery for the region currently visible on your map screen.",
-                        fontSize = 11.sp,
-                        color = colors.textMuted
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { triggerViewportDownload(MapLayerMode.DARK_TILES) },
-                            enabled = !mapStatus.isDownloading,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
-                        ) {
-                            Text("DARK AREA", style = monoStyle(10.sp, FontWeight.ExtraBold))
-                        }
-                        Button(
-                            onClick = { triggerViewportDownload(MapLayerMode.SATELLITE) },
-                            enabled = !mapStatus.isDownloading,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
-                        ) {
-                            Text("SAT AREA", style = monoStyle(10.sp, FontWeight.ExtraBold))
-                        }
-                    }
-                }
-
-                // Pack 3: Route Corridor Tile Pack
-                CockpitCard {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Route Corridor Tile Pack (Z3–Z7)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                            Text(
-                                if (hasRoute) {
-                                    "Download Dark or Satellite tiles along ${telemetry.depAirport!!.code} → ${telemetry.arrAirport!!.code} (≤650 tiles)"
-                                } else {
-                                    "Set a From & To route to cache a flight corridor"
-                                },
-                                fontSize = 11.sp,
-                                color = colors.textMuted
-                            )
-                        }
-                        TextButton(
-                            onClick = {
-                                showDownloadSheet = false
-                                pendingDepAirport = null
-                                routePickerStep = "DEP"
-                            },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                if (hasRoute) "CHANGE ROUTE" else "SET ROUTE",
-                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.accent)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                if (hasRoute) {
-                                    TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.DARK_TILES) }
-                                    TelemetryStore.maps.startRouteCorridorDownload(
-                                        telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.DARK_TILES
-                                    )
-                                }
-                            },
-                            enabled = hasRoute && !mapStatus.isDownloading,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
-                        ) {
-                            Text("DARK CORRIDOR", style = monoStyle(10.sp, FontWeight.ExtraBold))
-                        }
-                        Button(
-                            onClick = {
-                                if (hasRoute) {
-                                    TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.SATELLITE) }
-                                    TelemetryStore.maps.startRouteCorridorDownload(
-                                        telemetry.depAirport!!, telemetry.arrAirport!!, MapLayerMode.SATELLITE
-                                    )
-                                }
-                            },
-                            enabled = hasRoute && !mapStatus.isDownloading,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.buttonColors(containerColor = colors.accentSoft, contentColor = colors.accent)
-                        ) {
-                            Text("SAT CORRIDOR", style = monoStyle(10.sp, FontWeight.ExtraBold))
-                        }
-                    }
-                }
-
-                if (mapStatus.isDownloading) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                mapStatus.downloadLabel,
-                                style = monoStyle(11.sp, FontWeight.Bold, colors.accent),
-                                modifier = Modifier.weight(1f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            TextButton(onClick = { TelemetryStore.maps.cancelDownloads() }) {
-                                Text("CANCEL", style = monoStyle(11.sp, FontWeight.Bold, colors.amber))
-                            }
-                        }
-                        LinearProgressIndicator(
-                            progress = { mapStatus.downloadProgress },
-                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                            color = colors.green,
-                            trackColor = colors.bg
-                        )
-                    }
-                } else if (mapStatus.lastMessage.isNotBlank()) {
-                    val msgLower = mapStatus.lastMessage.lowercase(Locale.US)
-                    val msgColor = when {
-                        msgLower.contains("failed") || msgLower.contains("error") -> colors.red
-                        msgLower.contains("cancel") || msgLower.contains("rate-limit") || msgLower.contains("cleared") -> colors.amber
-                        else -> colors.green
-                    }
-                    Text(mapStatus.lastMessage, style = monoStyle(11.sp, FontWeight.Bold, msgColor))
-                }
-
                 Text(
-                    text = "Map sources: Natural Earth (vector base), Esri Dark Gray Canvas © Esri, HERE, Garmin, OpenStreetMap contributors (Dark tiles), Imagery © Esri, Maxar, Earthstar Geographics (Satellite tiles).",
+                    text = "Map sources: NASA Blue Marble, GEBCO & Black Marble (3D Globe), Natural Earth (vector base), Esri Dark Gray Canvas © Esri, HERE, Garmin, OpenStreetMap contributors (Dark tiles), Imagery © Esri, Maxar, Earthstar Geographics (Satellite tiles).",
                     fontSize = 10.sp,
                     color = colors.textMuted.copy(alpha = 0.85f)
                 )
@@ -1952,6 +2119,29 @@ fun MapScreen(telemetry: TelemetryState) {
                     routePickerStep = null
                 }
             } else null
+        )
+    }
+
+    if (confirmClearGlobePack) {
+        AlertDialog(
+            onDismissRequest = { confirmClearGlobePack = false },
+            containerColor = colors.surface,
+            title = { Text("Clear 3D Globe Pack?", color = colors.textPrimary) },
+            text = {
+                Text(
+                    "Remove the downloaded NASA Blue Marble, GEBCO 3D Elevation, and Black Marble textures and fall back to the offline vector globe?",
+                    color = colors.textMuted
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClearGlobePack = false
+                    TelemetryStore.maps.clearGlobePackAsync()
+                }) { Text("CLEAR", color = colors.red) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearGlobePack = false }) { Text("CANCEL", color = colors.textMuted) }
+            }
         )
     }
 

@@ -46,7 +46,8 @@ enum class HudColor(val label: String) {
 enum class MapLayerMode(val label: String) {
     VECTOR("VECTOR"),
     DARK_TILES("DARK MAP"),
-    SATELLITE("SATELLITE")
+    SATELLITE("SATELLITE"),
+    GLOBE("GLOBE")
 }
 
 enum class Constellation(val shortCode: String, val displayName: String) {
@@ -138,6 +139,8 @@ data class FlightRecord(
 data class MapPackStatus(
     val hasHdVectorPack: Boolean = false,
     val hdVectorSizeMb: Float = 0f,
+    val hasGlobePack: Boolean = false,
+    val globePackSizeMb: Double = 0.0,
     val darkTileCount: Int = 0,
     val darkTileSizeMb: Float = 0f,
     val satTileCount: Int = 0,

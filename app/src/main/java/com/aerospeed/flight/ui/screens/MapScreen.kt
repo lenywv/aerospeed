@@ -526,11 +526,11 @@ fun MapScreen(telemetry: TelemetryState) {
     }
 
     val activeLayerTileCount = when (layerMode) {
-        MapLayerMode.VECTOR -> 0
+        MapLayerMode.VECTOR, MapLayerMode.GLOBE -> 0
         MapLayerMode.DARK_TILES -> mapStatus.darkTileCount
         MapLayerMode.SATELLITE -> mapStatus.satTileCount
     }
-    val showEmptyLayerBanner = layerMode != MapLayerMode.VECTOR &&
+    val showEmptyLayerBanner = (layerMode == MapLayerMode.DARK_TILES || layerMode == MapLayerMode.SATELLITE) &&
         activeLayerTileCount == 0 &&
         !mapStatus.isDownloading
     val hasRoute = telemetry.depAirport != null && telemetry.arrAirport != null
@@ -838,7 +838,7 @@ fun MapScreen(telemetry: TelemetryState) {
 
             // 4. Offline Cached Raster Tile Overlay with bilinear filtering & parent-tile fallback
             val nativeCanvas = drawContext.canvas.nativeCanvas
-            if (layerMode != MapLayerMode.VECTOR) {
+            if (layerMode == MapLayerMode.DARK_TILES || layerMode == MapLayerMode.SATELLITE) {
                 @Suppress("UNUSED_EXPRESSION")
                 tileRevision // Trigger redraw as background tile decodes complete
                 val z = zLevel.roundToInt().coerceIn(3, 7)
@@ -1198,6 +1198,7 @@ fun MapScreen(telemetry: TelemetryState) {
                             MapLayerMode.VECTOR -> true
                             MapLayerMode.DARK_TILES -> mapStatus.darkTileCount > 0
                             MapLayerMode.SATELLITE -> mapStatus.satTileCount > 0
+                            MapLayerMode.GLOBE -> mapStatus.hasGlobePack
                         }
                         val textColor = when {
                             active -> Color.Black
@@ -1529,10 +1530,14 @@ fun MapScreen(telemetry: TelemetryState) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val baseStr = if (mapStatus.hasHdVectorPack) "HD 50M VECTOR" else "LITE 110M VECTOR"
-                    val hudLeft = if (layerMode == MapLayerMode.VECTOR) {
-                        "$baseStr • Z${String.format(Locale.US, "%.1f", localZoom)}"
-                    } else {
-                        "${layerMode.label} ($activeLayerTileCount TILES) • Z${String.format(Locale.US, "%.1f", localZoom)}"
+                    val hudLeft = when (layerMode) {
+                        MapLayerMode.VECTOR -> "$baseStr • Z${String.format(Locale.US, "%.1f", localZoom)}"
+                        MapLayerMode.GLOBE -> {
+                            val globeStr = if (mapStatus.hasGlobePack) "3D GLOBE HD" else "3D GLOBE"
+                            "$globeStr • Z${String.format(Locale.US, "%.1f", localZoom)}"
+                        }
+                        MapLayerMode.DARK_TILES, MapLayerMode.SATELLITE ->
+                            "${layerMode.label} ($activeLayerTileCount TILES) • Z${String.format(Locale.US, "%.1f", localZoom)}"
                     }
                     Text(
                         text = hudLeft,
@@ -1980,7 +1985,7 @@ fun MapScreen(telemetry: TelemetryState) {
                 "Permanently delete all ${mapStatus.darkTileCount} cached offline Dark Map tiles (${String.format(Locale.US, "%.1f", mapStatus.darkTileSizeMb)} MB)?"
             MapLayerMode.SATELLITE -> "Clear Satellite Tiles?" to
                 "Permanently delete all ${mapStatus.satTileCount} cached offline Satellite tiles (${String.format(Locale.US, "%.1f", mapStatus.satTileSizeMb)} MB)?"
-            null, MapLayerMode.VECTOR -> "Clear All Cached Map Tiles?" to
+            null, MapLayerMode.VECTOR, MapLayerMode.GLOBE -> "Clear All Cached Map Tiles?" to
                 "Permanently delete all ${mapStatus.cachedTileCount} cached offline Dark and Satellite map tiles (${String.format(Locale.US, "%.1f", mapStatus.cachedTileSizeMb)} MB)?"
         }
         AlertDialog(

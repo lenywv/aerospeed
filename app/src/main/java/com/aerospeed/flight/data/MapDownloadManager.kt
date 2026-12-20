@@ -76,20 +76,49 @@ class MapDownloadManager(
     private val _tileRevision = MutableStateFlow(0)
     val tileRevision: StateFlow<Int> = _tileRevision.asStateFlow()
 
+    private val _globePackRevision = MutableStateFlow(0)
+    val globePackRevision: StateFlow<Int> = _globePackRevision.asStateFlow()
+
+    val globeDayFile: File get() = File(mapsDir, "globe_day.jpg")
+    val globeElevFile: File get() = File(mapsDir, "globe_elev.jpg")
+    val globeNightFile: File get() = File(mapsDir, "globe_night.jpg")
+
+    fun hasGlobePack(): Boolean =
+        globeDayFile.exists() && globeDayFile.length() > MIN_GLOBE_TEXTURE_BYTES &&
+            globeElevFile.exists() && globeElevFile.length() > MIN_GLOBE_TEXTURE_BYTES &&
+            globeNightFile.exists() && globeNightFile.length() > MIN_GLOBE_TEXTURE_BYTES
+
+    private fun globePackSizeBytes(): Long =
+        listOf(globeDayFile, globeElevFile, globeNightFile).sumOf { f ->
+            if (f.exists()) f.length() else 0L
+        }
+
     companion object {
         private const val NE_BASE = "https://raw.githubusercontent.com/martynafford/natural-earth-geojson/0b9a6ceb0a7032713abd9460ac1e995a9c60cd1e/50m"
         private const val URL_LAND_50M = "$NE_BASE/physical/ne_50m_land.json"
         private const val URL_BORDERS_50M = "$NE_BASE/cultural/ne_50m_admin_0_boundary_lines_land.json"
         private const val URL_LAKES_50M = "$NE_BASE/physical/ne_50m_lakes.json"
         private const val URL_CITIES_50M = "$NE_BASE/cultural/ne_50m_populated_places_simple.json"
+        const val GLOBE_DAY_URL = "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-base/july/world.200407.3x5400x2700.jpg"
+        const val GLOBE_ELEV_URL = "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/topography/gebco_08_rev_elev_5400x2700.jpg"
+        const val GLOBE_NIGHT_URL = "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/imagerecords/144000/144898/BlackMarble_2016_01deg.jpg"
         private const val MAX_GEOJSON_BYTES = 15 * 1024 * 1024
+        private const val MAX_GLOBE_TEXTURE_BYTES = 8 * 1024 * 1024
+        private const val MIN_GLOBE_TEXTURE_BYTES = 10_000L
         private const val MAX_TILE_BYTES = 512 * 1024
         private const val MAX_REDIRECTS = 3
         private const val MAX_DISK_TILE_BYTES = 100L * 1024L * 1024L
         private const val TARGET_DISK_TILE_BYTES = 85L * 1024L * 1024L
         private val CARTO_SHARDS = arrayOf("a", "b", "c", "d")
+        private val HD_VECTOR_FILENAMES = listOf(
+            "hd_land_50m.json",
+            "hd_borders_50m.json",
+            "hd_lakes_50m.json",
+            "hd_cities_50m.json"
+        )
         private val ALLOWED_HOSTS = setOf(
             "raw.githubusercontent.com",
+            "assets.science.nasa.gov",
             "server.arcgisonline.com",
             "a.basemaps.cartocdn.com",
             "b.basemaps.cartocdn.com",
@@ -120,12 +149,16 @@ class MapDownloadManager(
 
     fun refreshStatus() {
         val hdBytes = assets.hdPackSizeBytes()
+        val globeReady = hasGlobePack()
+        val globeBytes = globePackSizeBytes()
         val (darkCount, darkBytes) = scanTileLayer("dark")
         val (satCount, satBytes) = scanTileLayer("sat")
         _status.update {
             it.copy(
                 hasHdVectorPack = assets.hasHdPack,
                 hdVectorSizeMb = hdBytes / (1024f * 1024f),
+                hasGlobePack = globeReady,
+                globePackSizeMb = globeBytes / (1024.0 * 1024.0),
                 darkTileCount = darkCount,
                 darkTileSizeMb = darkBytes / (1024f * 1024f),
                 satTileCount = satCount,
@@ -141,6 +174,13 @@ class MapDownloadManager(
     fun startHdWorldVectorDownload() {
         if (_status.value.isDownloading) return
         val job = downloadScope.launch { downloadHdWorldVectorPack() }
+        activeDownloadJob.set(job)
+        job.invokeOnCompletion { activeDownloadJob.compareAndSet(job, null) }
+    }
+
+    fun startGlobePackDownload() {
+        if (_status.value.isDownloading) return
+        val job = downloadScope.launch { downloadGlobePack() }
         activeDownloadJob.set(job)
         job.invokeOnCompletion { activeDownloadJob.compareAndSet(job, null) }
     }
@@ -176,6 +216,10 @@ class MapDownloadManager(
 
     fun clearHdVectorPackAsync() {
         downloadScope.launch { clearHdVectorPack() }
+    }
+
+    fun clearGlobePackAsync() {
+        downloadScope.launch { clearGlobePack() }
     }
 
     fun clearTileCacheAsync(layer: MapLayerMode? = null) {
@@ -299,9 +343,114 @@ class MapDownloadManager(
 
     suspend fun clearHdVectorPack() = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
-            mapsDir.listFiles()?.forEach { it.delete() }
+            for (name in HD_VECTOR_FILENAMES) {
+                runCatching { File(mapsDir, name).delete() }
+                runCatching { File(mapsDir, "$name.tmp").delete() }
+            }
             assets.reloadHdMapPack()
             _status.update { it.copy(lastMessage = "Cleared HD vector pack (using lightweight 110m base).") }
+            refreshStatus()
+        }
+    }
+
+    /** Downloads NASA Public Domain 3D Globe textures (Day, GEBCO Elevation, Night Lights) atomically. */
+    suspend fun downloadGlobePack() = withContext(Dispatchers.IO) {
+        downloadMutex.withLock {
+            cancelFlag.set(false)
+            _status.update {
+                it.copy(
+                    isDownloading = true,
+                    downloadLabel = "Downloading 3D Globe Day...",
+                    downloadProgress = 0.0f,
+                    lastMessage = ""
+                )
+            }
+
+            val dayTmp = File(mapsDir, "${globeDayFile.name}.tmp")
+            val elevTmp = File(mapsDir, "${globeElevFile.name}.tmp")
+            val nightTmp = File(mapsDir, "${globeNightFile.name}.tmp")
+            val stages = listOf(
+                Triple(GLOBE_DAY_URL, dayTmp to globeDayFile, "Downloading 3D Globe Day..." to 0.0f),
+                Triple(GLOBE_ELEV_URL, elevTmp to globeElevFile, "Downloading 3D Elevation..." to 0.33f),
+                Triple(GLOBE_NIGHT_URL, nightTmp to globeNightFile, "Downloading Night Lights..." to 0.66f)
+            )
+
+            try {
+                for ((url, files, ui) in stages) {
+                    val (label, progress) = ui
+                    _status.update { it.copy(downloadLabel = label, downloadProgress = progress) }
+                    if (cancelFlag.get() || !currentCoroutineContext().isActive) {
+                        finishCancelled()
+                        return@withLock
+                    }
+                    val res = fetchBytes(url, MAX_GLOBE_TEXTURE_BYTES, requireImage = true)
+                    if (cancelFlag.get() || !currentCoroutineContext().isActive) {
+                        finishCancelled()
+                        return@withLock
+                    }
+                    val bytes = res.bytes
+                    if (bytes == null || bytes.size <= MIN_GLOBE_TEXTURE_BYTES || !isValidGlobeImageBytes(bytes)) {
+                        val reason = if (res.httpCode > 0 && res.httpCode !in 200..299) {
+                            "HTTP ${res.httpCode}"
+                        } else {
+                            "Invalid or incomplete globe texture"
+                        }
+                        throw IllegalStateException(reason)
+                    }
+                    files.first.writeBytes(bytes)
+                }
+
+                // Commit all 3 staged textures together only after all 3 succeed and pass validation
+                for ((_, files, _) in stages) {
+                    val (tmp, target) = files
+                    if (!tmp.renameTo(target)) {
+                        tmp.copyTo(target, overwrite = true)
+                        tmp.delete()
+                    }
+                }
+
+                _globePackRevision.update { it + 1 }
+                _status.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 1.0f,
+                        downloadLabel = "",
+                        lastMessage = "3D Globe Pack ready offline!"
+                    )
+                }
+                refreshStatus()
+            } catch (e: CancellationException) {
+                finishCancelled()
+                throw e
+            } catch (e: Exception) {
+                _status.update {
+                    it.copy(
+                        isDownloading = false,
+                        downloadProgress = 0f,
+                        downloadLabel = "",
+                        lastMessage = "3D Globe download failed: ${e.message ?: "Check Wi-Fi"}"
+                    )
+                }
+            } finally {
+                for ((_, files, _) in stages) {
+                    runCatching { if (files.first.exists()) files.first.delete() }
+                }
+                activeConnection.set(null)
+                if (_status.value.isDownloading) {
+                    _status.update { it.copy(isDownloading = false, downloadLabel = "") }
+                }
+            }
+        }
+    }
+
+    suspend fun clearGlobePack() = withContext(Dispatchers.IO) {
+        downloadMutex.withLock {
+            for (file in listOf(globeDayFile, globeElevFile, globeNightFile)) {
+                runCatching { if (file.exists()) file.delete() }
+                runCatching { File(mapsDir, "${file.name}.tmp").delete() }
+            }
+            _globePackRevision.update { it + 1 }
+            _status.update { it.copy(lastMessage = "Cleared 3D Globe Pack.") }
             refreshStatus()
         }
     }
@@ -555,7 +704,7 @@ class MapDownloadManager(
     }
 
     suspend fun clearTileCache(layer: MapLayerMode? = null) = withContext(Dispatchers.IO) {
-        if (layer == MapLayerMode.VECTOR) return@withContext
+        if (layer == MapLayerMode.VECTOR || layer == MapLayerMode.GLOBE) return@withContext
         downloadMutex.withLock {
             cacheGeneration.incrementAndGet()
             val message = when (layer) {
@@ -571,7 +720,7 @@ class MapDownloadManager(
                     evictLayerFromMemory("sat/")
                     "Cleared cached Satellite tiles."
                 }
-                null, MapLayerMode.VECTOR -> {
+                null, MapLayerMode.VECTOR, MapLayerMode.GLOBE -> {
                     tilesDir.deleteRecursively()
                     tilesDir.mkdirs()
                     tileMemCache.evictAll()
@@ -829,6 +978,23 @@ class MapDownloadManager(
                 break
             }
         }
+    }
+
+    private fun isValidGlobeImageBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 12) return false
+        val isPng = bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+        val isJpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+        val isWebp = bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        if (!isPng && !isJpeg && !isWebp) return false
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+        return boundsOpts.outWidth in 256..8192 && boundsOpts.outHeight in 128..4096
     }
 
     private fun isValidImageTileBytes(bytes: ByteArray): Boolean {

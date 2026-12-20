@@ -469,7 +469,18 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             return false
         }
 
-        val notification = buildNotification(initialText)
+        val t = TelemetryStore.telemetry.value
+        val content = if (t.hasFix || t.isSimulating || (t.depAirport != null && t.arrAirport != null)) {
+            NotificationFormatter.formatFlightNotification(t, System.currentTimeMillis())
+        } else {
+            FlightNotificationContent(
+                title = "AeroSpeed Flight Telemetry",
+                contentText = initialText,
+                expandedText = null,
+                progressPercent = null
+            )
+        }
+        val notification = buildNotification(content)
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
@@ -503,7 +514,7 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(content: FlightNotificationContent): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pending = PendingIntent.getActivity(
             this,
@@ -530,16 +541,29 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
             stopIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_flight)
-            .setContentTitle("AeroSpeed Flight Telemetry")
-            .setContentText(text)
+            .setContentTitle(content.title)
+            .setContentText(content.contentText)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setContentIntent(pending)
             .addAction(0, toggleRecLabel, toggleRecPending)
             .addAction(0, "Stop Tracking", stopPending)
-            .build()
+
+        if (content.progressPercent != null) {
+            builder.setProgress(100, content.progressPercent.coerceIn(0, 100), false)
+        } else {
+            builder.setProgress(0, 0, false)
+        }
+
+        if (!content.expandedText.isNullOrBlank()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(content.expandedText))
+        }
+
+        return builder.build()
     }
 
     private fun updateNotificationIfDue(force: Boolean = false) {
@@ -547,27 +571,14 @@ class FlightTrackingService : Service(), LocationListener, SensorEventListener {
         if (!force && (now - lastNotifUpdateMs) < 3000L) return
         lastNotifUpdateMs = now
 
-        val t = TelemetryStore.telemetry.value
-        val text = if (t.hasFix || t.isSimulating) {
-            val spd = AviationMath.formatSpeed(t.groundSpeedMs, t.speedUnit, t.activeAltM)
-            val (altStr, altU) = AviationMath.formatAltitude(t.activeAltM, t.altUnit, t.hasAltitude)
-            val altDisplay = if (altU.isEmpty()) altStr else "$altStr $altU"
-            val rec = if (t.isRecording) "● REC • " else ""
-            val sim = if (t.isSimulating) "[SIM] " else ""
-            val est = if (t.isEstimated) "[EST] " else ""
-            "$sim$est$rec$spd ${t.speedUnit.label} • $altDisplay • ${t.flightPhase.label}"
-        } else {
-            when (t.gpsStatusLabel) {
-                "GPS OFF IN SETTINGS" -> "GPS off in system settings"
-                "PRECISE LOCATION NEEDED" -> "Location permission needed"
-                "NO GPS HARDWARE" -> "No GPS hardware"
-                else -> "Searching satellites (${t.satellitesInUse}/${t.satellitesInView} sats)"
-            }
-        }
         if (!foregroundActive) return
+        val content = NotificationFormatter.formatFlightNotification(
+            TelemetryStore.telemetry.value,
+            System.currentTimeMillis()
+        )
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
-            nm?.notify(NOTIF_ID, buildNotification(text))
+            nm?.notify(NOTIF_ID, buildNotification(content))
         }
     }
 

@@ -24,7 +24,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 * **Ground Speed & Units:** Large live readout selectable between **KTS**, **KM/H**, **MPH**, and **MACH**, paired with a horizontal speed bar plus **MAX**, **AVG**, and companion **GS MACH** / knots metrics.
 * **Altitude & Vertical Speed:** Choose **FT**, **M**, or **FL** (sea-level geoid correction can be toggled in **Settings & Tools**), vertical speed indicator (**FT / MIN** while climbing or descending, **LEVEL** in cruise), **MAX ALT**, and estimated standard-atmosphere outside temperature (**OUTSIDE TEMP**).
 * **Primary Control Bar:** Elevated one-tap **RECORD / PAUSE**, **STOP GPS / START GPS** (with confirmation before stopping an active recording), and **HUD** buttons placed directly beneath altitude for quick access without scrolling.
-* **Route & Local ETA:** Search **197 airports** by IATA code, city, country, or alias (with a nearest-airport suggestion when locked, a **CLEAR** route button, and a swap button between **FROM** and **TO**). Shows great-circle progress, remaining distance, time left, and destination **LOCAL ETA** adjusted for daylight saving time.
+* **Route & Local ETA:** Search **5,338 commercial airports** worldwide by IATA code, city, country, or alias (with a nearest-airport suggestion when locked, a **CLEAR** route button, and a swap button between **FROM** and **TO**). Shows great-circle progress, remaining distance, time left, and destination **LOCAL ETA** adjusted for daylight saving time.
 * **Compass, Barometer & G-Force:** Live ground-track compass rose showing bearing to your destination when a route is set, cabin barometer pressure and equivalent cabin altitude on supported phones, live G-force readout with tap-to-reset **MIN/MAX** peaks, and session distance/duration.
 * **Nearest Place & Profile Chart:** Displays the closest city or airport (tap to copy coordinates to the clipboard), a clickable satellite count chip opening **Satellites**, and a live altitude/speed flight profile chart.
 
@@ -34,12 +34,14 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 * **Diagnostics & Crash Log:** View size and share a rolling local log (capped at 200 KB) of service lifecycle, permission, GPS restart, and crash events — no coordinates or personal identifiers are recorded.
 
 ### Map
-* **Offline Moving Map & Gestures:** Full-screen world map supporting three layers (**VECTOR**, **DARK MAP**, and **SATELLITE**) with smooth pinch-to-zoom, double-tap to zoom in, two-finger tap to zoom out, drag fling inertia, a **Fit Route** button, a recenter/follow-plane button, and a live **Day/Night Solar Terminator** toggle.
-* **Route, Trail & Replay Overlays:** Draws your dashed great-circle route arc, flown flight trail, rotating aircraft marker, airports, and (when installed) world city labels. Opening any saved flight from **Flights** replays its full track on the map with start/end markers and a **BACK TO LIVE** pill.
-* **Optional Offline Map Packs:** Layer tabs indicate when **Dark** or **Satellite** imagery isn't cached yet and offer quick **Download Route** or **Download This Area** prompts. Tap **MAPS** (changes to **HD OK** once installed) on Wi-Fi before boarding to manage:
-  * **HD 50m World Vector Map** (~1.8 MB): sharper coastlines, country borders, lakes, and 1,200+ world cities.
-  * **Current Area & Route Corridor Tile Packs (`Z3–Z7`):** cached **Dark** or **Satellite** imagery for the visible map region or along your selected route, with smooth scaling past `Z7` and automatic fallback to the offline vector map wherever tiles are absent.
-  * **Per-layer Storage Controls:** Inspect and clear **Dark** tiles, **Satellite** tiles, or the HD vector pack independently with confirmation prompts.
+* **Offline Moving Map & 3D Globe:** Full-screen map supporting four layers — **VECTOR**, **DARK MAP**, **SATELLITE**, and a hardware-accelerated OpenGL ES 3.0 **GLOBE** view. Gestures include smooth pinch-to-zoom, drag orbit/pan (with fling inertia on 2D layers), double-tap to zoom in, two-finger tap to zoom out (2D), **Zoom +/-**, **Fit Route**, recenter/follow-plane controls, and a live **Day/Night Solar Terminator**.
+* **Interactive 3D Globe Mode:** Works completely offline right out of the box with zero extra APK bloat using a procedural deep-navy globe and Natural Earth coastlines and borders. Add the optional **3D Globe Pack (~3.5 MB)** for **NASA Blue Marble** daylight imagery, **GEBCO** displaced mountain relief, and **Black Marble** night city lights blended across a live solar terminator with an atmospheric rim glow, plus elevated 3D great-circle route arcs, altitude-raised flight tracks, and orbit/follow camera controls.
+* **Route, Trail & Replay Overlays:** Draws your dashed great-circle route arc, flown flight trail, dashed amber dead-reckoning projection (when enabled during signal loss), aircraft marker, airports, and (when installed) world city labels. Opening any saved flight from **Flights** replays its full track on both 2D maps and the 3D Globe with start/end markers and a **BACK TO LIVE** pill.
+* **One-Tap Offline Map Downloads:** Layer tabs flag packs that aren't cached yet, and a one-tap download pill appears right above the bottom telemetry strip for **3D Globe**, **HD Borders & Cities**, or uncached **Dark Map** / **Satellite** views — complete with an inline live progress bar and cancel button. Tap **MAPS** (changes to **HD OK** once installed) on Wi-Fi before boarding to manage:
+  * **3D Globe Pack (~3.5 MB):** NASA Blue Marble day imagery, GEBCO 3D elevation relief, and Black Marble night city lights.
+  * **HD World Borders & Cities (~4.5 MB):** sharper 50m coastlines, country borders, lakes, and 1,200+ world cities.
+  * **Current Area & Route Corridor Tile Packs (`Z3–Z7`):** cached **Dark Map** (powered by **Esri World Dark Gray Base**, no API key required) or **Satellite** imagery for the visible map region or along your selected route, with smooth scaling past `Z7` and automatic fallback to the offline vector map wherever tiles are absent.
+  * **Per-layer Storage Controls:** Inspect and clear the **3D Globe Pack**, **HD World Borders & Cities**, **Dark Map** tiles, or **Satellite** tiles independently with confirmation prompts.
 
 ### Satellites
 * **Polar Sky Plot:** Live positions of satellites across **GPS**, **Galileo**, **GLONASS**, **BeiDou**, and **NavIC** (plus **QZSS** and **SBAS** when reported by your phone), with a complete constellation legend. Filled circles indicate satellites actively used in your position fix; outlined circles are tracked in view.
@@ -63,7 +65,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 ### Pre-Flight (on Wi-Fi / on the ground)
 1. Open AeroSpeed and allow **"While using the app"** location access (AeroSpeed never requests **"All the time"** background location) — plus notifications if you want the live status bar readout with quick **Pause / Record** and **Stop Tracking** actions.
 2. *(Optional)* In **Cockpit**, pick your **FROM** and **TO** airports to enable the great-circle route, progress bar, and local ETA.
-3. *(Optional)* In **Map**, tap **MAPS** to download the **HD 50m World Vector Map** (~1.8 MB) and/or cache **Dark** or **Satellite** imagery for your route corridor or current map area for permanent offline viewing.
+3. *(Optional)* In **Map**, use the one-tap download pill or tap **MAPS** to grab the **3D Globe Pack (~3.5 MB)**, **HD World Borders & Cities (~4.5 MB)**, and/or **Dark Map** or **Satellite** imagery for your route corridor or current map area for permanent offline viewing.
 4. *(Optional)* Try everything from your desk by opening the top-bar **Settings & Tools** button and starting the **Demo Flight Simulator**. Simulated flights are clearly tagged `SIM` and never overwrite real recorded flights.
 
 ### In-Flight (Airplane Mode)
@@ -93,7 +95,7 @@ AeroSpeed is organized into four tabs plus a fullscreen window HUD. Two display 
 * **100% on-device data:** Flight logs, preferences, downloaded map packs, and local diagnostic logs stay strictly on your phone.
 * **Zero tracking:** No ads, no analytics, no telemetry uploads, and no accounts.
 * **No cloud backups:** Android cloud and device backups are disabled for this app so your flight history stays solely on your device.
-* **Strict HTTPS-only optional downloads:** Unencrypted network connections are blocked. The app makes network requests **only** when you manually tap a download button in **Map → GET MAPS**.
+* **Strict HTTPS-only optional downloads:** Unencrypted network connections are blocked. The app makes network requests **only** when you manually tap a download button in **Map** (the on-screen pill or **MAPS** sheet).
 * **Privacy-safe diagnostics:** Optional debug log exports contain only app lifecycle, permission, GPS status, and crash details — never GPS coordinates or personal identifiers.
 
 AeroSpeed requests only these permissions (with GPS and barometer hardware both marked optional; granting **"While using the app"** location is all that is needed — **"All the time"** background location is not requested):
@@ -105,7 +107,7 @@ AeroSpeed requests only these permissions (with GPS and barometer hardware both 
 | `FOREGROUND_SERVICE` | Allows active flight recording or demo simulation to keep running reliably when the screen is locked or you switch apps. |
 | `FOREGROUND_SERVICE_LOCATION` | Declares that the background service tracks live location while an active flight log is running. |
 | `POST_NOTIFICATIONS` | Shows the ongoing flight status notification with the one-tap **Stop Tracking** action on Android 13+. |
-| `INTERNET` | Optional and user-initiated only: downloads HD offline vector maps or route-corridor map tiles over HTTPS when requested on Wi-Fi. |
+| `INTERNET` | Optional and user-initiated only: downloads optional 3D Globe textures, HD offline vector maps, or Dark/Satellite map tiles over HTTPS when requested on Wi-Fi. |
 
 ---
 
@@ -167,14 +169,14 @@ On pushes and pull requests to `main` touching Android/Gradle files or the workf
    * **`AeroSpeed-R8-Mapping`** — `app/build/outputs/mapping/release/mapping.txt` (for de-obfuscating release stack traces)
 
 ### Bundled Offline Assets
-* `app/src/main/assets/world_land_110m.json` (~76 KB) — lightweight built-in world landmass outline
-* `app/src/main/assets/airports.json` (~25 KB) — 197 global and regional airports with elevation, search aliases, and timezone metadata
+* `app/src/main/assets/world_land_110m.json` (~75 KB) — lightweight built-in world landmass outline
+* `app/src/main/assets/airports.json` (~737 KB) — 5,338 commercial airports worldwide with elevation, search aliases, and timezone metadata
 * `app/src/main/assets/egm96_grid.json` (~1 KB) — coarse 15° EGM96 geoid undulation fallback grid when Android native MSL altitude is unavailable
 
 ### Data & Map Attribution
 * **Natural Earth** — Public domain 110m bundled landmass geometry and optional 50m HD coastlines, country borders, lakes, and populated places (fetched on demand via the [`martynafford/natural-earth-geojson`](https://github.com/martynafford/natural-earth-geojson) mirror).
-* **CARTO** — Optional **Dark Map** corridor basemap tiles (`basemaps.cartocdn.com/dark_all`), © OpenStreetMap contributors, © CARTO.
-* **Esri** — Optional **Satellite** corridor basemap tiles (`World_Imagery` via ArcGIS Online).
+* **NASA / GEBCO** — Optional **3D Globe** textures fetched on demand from NASA: Blue Marble daylight imagery, GEBCO elevation relief, and Black Marble night city lights.
+* **Esri** — Optional **Dark Map** tiles (`Canvas/World_Dark_Gray_Base` via ArcGIS Online, no API key required; © Esri, HERE, Garmin, OpenStreetMap contributors) and **Satellite** tiles (`World_Imagery` via ArcGIS Online; © Esri, Maxar, Earthstar Geographics).
 * **EGM96** — Coarse 15° geoid height grid for offline sea-level altitude adjustment fallback.
 
 ### License

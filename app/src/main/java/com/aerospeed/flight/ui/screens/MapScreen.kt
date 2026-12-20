@@ -134,6 +134,9 @@ fun MapScreen(telemetry: TelemetryState) {
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var lastFittedSavedFlightId by remember { mutableStateOf<Long?>(null) }
     var wasViewingSaved by remember { mutableStateOf(false) }
+    var readyDismissed by remember { mutableStateOf(false) }
+    var transientToast by remember { mutableStateOf<String?>(null) }
+    var lastSeenStatusMessage by remember { mutableStateOf(mapStatus.lastMessage) }
 
     val savedRouteArc = remember(
         viewingSaved?.flight?.id,
@@ -566,6 +569,64 @@ fun MapScreen(telemetry: TelemetryState) {
         MapLayerMode.SATELLITE -> mapStatus.satTileCount
     }
     val hasRoute = telemetry.depAirport != null && telemetry.arrAirport != null
+    val corridorLayer = if (layerMode == MapLayerMode.SATELLITE) MapLayerMode.SATELLITE else MapLayerMode.DARK_TILES
+    val isPreFlight = telemetry.flightPhase in setOf(
+        FlightPhase.STANDBY,
+        FlightPhase.GROUND,
+        FlightPhase.TAXI
+    ) && telemetry.groundSpeedMs < 50.0
+
+    LaunchedEffect(
+        telemetry.depAirport?.code,
+        telemetry.arrAirport?.code,
+        corridorLayer,
+        tileRevision
+    ) {
+        TelemetryStore.maps.inspectRouteCorridorAsync(
+            telemetry.depAirport,
+            telemetry.arrAirport,
+            corridorLayer
+        )
+    }
+
+    val expectedCorridorKey = if (hasRoute) {
+        "${telemetry.depAirport!!.code}-${telemetry.arrAirport!!.code}-${corridorLayer.name}"
+    } else {
+        ""
+    }
+    val corridorMatches = hasRoute &&
+        mapStatus.corridorRouteKey == expectedCorridorKey &&
+        mapStatus.corridorTotalTiles > 0
+    val corridorReady = corridorMatches && mapStatus.corridorCachedTiles >= mapStatus.corridorTotalTiles
+    val corridorPartialPct = if (corridorMatches && mapStatus.corridorCachedTiles > 0 && !corridorReady) {
+        ((mapStatus.corridorCachedTiles * 100f) / mapStatus.corridorTotalTiles).roundToInt().coerceIn(1, 99)
+    } else {
+        0
+    }
+    val allPreFlightReady = hasRoute && mapStatus.hasGlobePack && mapStatus.hasHdVectorPack && corridorReady
+
+    LaunchedEffect(allPreFlightReady) {
+        if (!allPreFlightReady) readyDismissed = false
+    }
+
+    LaunchedEffect(mapStatus.lastMessage, showDownloadSheet, mapStatus.isDownloading) {
+        if (mapStatus.isDownloading || showDownloadSheet) {
+            transientToast = null
+            if (mapStatus.lastMessage.isNotBlank()) {
+                lastSeenStatusMessage = mapStatus.lastMessage
+            }
+            return@LaunchedEffect
+        }
+        val msg = mapStatus.lastMessage
+        if (msg.isNotBlank() && msg != lastSeenStatusMessage) {
+            lastSeenStatusMessage = msg
+            transientToast = msg
+            delay(4_000L)
+            if (transientToast == msg) {
+                transientToast = null
+            }
+        }
+    }
 
     val globeSnapshot = if (layerMode == MapLayerMode.GLOBE) {
         GlobeRenderSnapshot(
@@ -1324,12 +1385,13 @@ fun MapScreen(telemetry: TelemetryState) {
                 }
 
                 // Offline Map Packs button
+                val packsTint = if (allPreFlightReady) colors.green else colors.accent
                 Row(
                     modifier = Modifier
                         .height(44.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(colors.surface.copy(alpha = 0.92f))
-                        .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                        .border(1.dp, packsTint.copy(alpha = 0.75f), RoundedCornerShape(8.dp))
                         .clickable {
                             TelemetryStore.maps.refreshStatusAsync()
                             showDownloadSheet = true
@@ -1340,13 +1402,13 @@ fun MapScreen(telemetry: TelemetryState) {
                     Icon(
                         Icons.Default.CloudDownload,
                         contentDescription = null,
-                        tint = colors.accent,
+                        tint = packsTint,
                         modifier = Modifier.size(15.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (mapStatus.hasHdVectorPack) "HD OK" else "MAPS",
-                        style = monoStyle(9.sp, FontWeight.ExtraBold, colors.accent),
+                        text = "PACKS",
+                        style = monoStyle(9.sp, FontWeight.ExtraBold, packsTint),
                         maxLines = 1,
                         softWrap = false
                     )
@@ -1487,7 +1549,7 @@ fun MapScreen(telemetry: TelemetryState) {
             }
         }
 
-        // Bottom Overlay Stack: Live Download Progress / Contextual One-Tap Download Pill / Status Strip
+        // Bottom Overlay Stack: Priority 1 Progress / Priority 2 Toast / Priority 3 Pre-Flight Strip + Status HUD
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1495,124 +1557,198 @@ fun MapScreen(telemetry: TelemetryState) {
                 .padding(10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (mapStatus.isDownloading) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surface.copy(alpha = 0.96f))
-                        .border(1.dp, colors.accent.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
-                        .clickable { showDownloadSheet = true }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            when {
+                mapStatus.isDownloading -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surface.copy(alpha = 0.96f))
+                            .border(1.dp, colors.accent.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = mapStatus.downloadLabel.ifBlank { "Downloading map pack..." },
-                            style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "${(mapStatus.downloadProgress * 100f).roundToInt()}%",
-                            style = monoStyle(10.sp, FontWeight.ExtraBold, colors.green),
-                            maxLines = 1
-                        )
-                        IconButton(
-                            onClick = { TelemetryStore.maps.cancelDownloads() },
-                            modifier = Modifier.size(28.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Cancel download",
-                                tint = colors.amber,
-                                modifier = Modifier.size(16.dp)
+                            Text(
+                                text = mapStatus.downloadLabel.ifBlank { "Downloading map pack..." },
+                                style = monoStyle(10.sp, FontWeight.Bold, colors.accent),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { showDownloadSheet = true }
                             )
+                            Text(
+                                text = "${(mapStatus.downloadProgress * 100f).roundToInt()}%",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.green),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            IconButton(
+                                onClick = { TelemetryStore.maps.cancelDownloads() },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Cancel download",
+                                    tint = colors.amber,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
+                        LinearProgressIndicator(
+                            progress = { mapStatus.downloadProgress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(end = 8.dp)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp)),
+                            color = colors.green,
+                            trackColor = colors.bg
+                        )
                     }
-                    LinearProgressIndicator(
-                        progress = { mapStatus.downloadProgress },
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
-                        color = colors.green,
-                        trackColor = colors.bg
-                    )
                 }
-            } else {
-                // One-tap contextual offline download action directly on the Map screen
-                val showGlobeDownload = layerMode == MapLayerMode.GLOBE && !mapStatus.hasGlobePack
-                val showVectorDownload = layerMode == MapLayerMode.VECTOR && !mapStatus.hasHdVectorPack
-                val showTileDownload =
-                    (layerMode == MapLayerMode.DARK_TILES || layerMode == MapLayerMode.SATELLITE) &&
-                        activeLayerTileCount == 0
 
-                if (showGlobeDownload || showVectorDownload || showTileDownload) {
-                    val primaryLabel = when {
-                        showGlobeDownload -> "Download 3D Globe (~3.5 MB)"
-                        showVectorDownload -> "Download HD Borders & Cities (~4.5 MB)"
-                        hasRoute -> "Download Route Offline"
-                        else -> "Download Area Offline"
+                transientToast != null -> {
+                    val toastMsg = transientToast!!
+                    val toastLower = toastMsg.lowercase(Locale.US)
+                    val toastColor = when {
+                        toastLower.contains("failed") || toastLower.contains("error") -> colors.red
+                        toastLower.contains("cancel") || toastLower.contains("paused") ||
+                            toastLower.contains("lost") || toastLower.contains("rate-limit") ||
+                            toastLower.contains("cleared") -> colors.amber
+                        else -> colors.green
                     }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 44.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(colors.surface.copy(alpha = 0.94f))
-                            .border(1.dp, colors.accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                            .clickable {
-                                when {
-                                    showGlobeDownload -> TelemetryStore.maps.startGlobePackDownload()
-                                    showVectorDownload -> TelemetryStore.maps.startHdWorldVectorDownload()
-                                    hasRoute -> TelemetryStore.maps.startRouteCorridorDownload(
-                                        telemetry.depAirport!!,
-                                        telemetry.arrAirport!!,
-                                        layerMode
-                                    )
-                                    else -> triggerViewportDownload(layerMode)
-                                }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                            .background(colors.surface.copy(alpha = 0.96f))
+                            .border(1.dp, toastColor.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                            .clickable { transientToast = null }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.CloudDownload,
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(18.dp)
-                        )
                         Text(
-                            text = primaryLabel,
-                            style = monoStyle(11.sp, FontWeight.ExtraBold, colors.textPrimary),
+                            text = toastMsg,
+                            style = monoStyle(10.sp, FontWeight.Bold, toastColor),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        if (showTileDownload && !hasRoute) {
-                            Text(
-                                text = "SET ROUTE",
-                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.amber),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        pendingDepAirport = null
-                                        routePickerStep = "DEP"
+                    }
+                }
+
+                isPreFlight && viewingSaved == null -> {
+                    if (!allPreFlightReady) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val routeChipLabel = if (hasRoute) {
+                                "✓ ${telemetry.depAirport!!.code}→${telemetry.arrAirport!!.code}"
+                            } else {
+                                "✗ ROUTE"
+                            }
+                            PreFlightChip(
+                                label = routeChipLabel,
+                                ready = hasRoute,
+                                onClick = {
+                                    pendingDepAirport = null
+                                    routePickerStep = "DEP"
+                                }
+                            )
+
+                            PreFlightChip(
+                                label = if (mapStatus.hasGlobePack) "✓ 3D GLOBE" else "✗ 3D GLOBE",
+                                ready = mapStatus.hasGlobePack,
+                                onClick = {
+                                    if (mapStatus.hasGlobePack) {
+                                        TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.GLOBE) }
+                                    } else {
+                                        TelemetryStore.maps.startGlobePackDownload()
                                     }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                }
                             )
-                        } else {
+
+                            PreFlightChip(
+                                label = if (mapStatus.hasHdVectorPack) "✓ HD MAP" else "✗ HD MAP",
+                                ready = mapStatus.hasHdVectorPack,
+                                onClick = {
+                                    if (mapStatus.hasHdVectorPack) {
+                                        TelemetryStore.updateMapUiState { it.copy(layerMode = MapLayerMode.VECTOR) }
+                                    } else {
+                                        TelemetryStore.maps.startHdWorldVectorDownload()
+                                    }
+                                }
+                            )
+
+                            val corridorLabel = when {
+                                corridorReady -> "✓ CORRIDOR"
+                                corridorPartialPct > 0 -> "↻ CORRIDOR ${corridorPartialPct}%"
+                                else -> "✗ CORRIDOR"
+                            }
+                            PreFlightChip(
+                                label = corridorLabel,
+                                ready = corridorReady,
+                                onClick = {
+                                    when {
+                                        !hasRoute -> {
+                                            pendingDepAirport = null
+                                            routePickerStep = "DEP"
+                                        }
+                                        corridorReady -> {
+                                            TelemetryStore.updateMapUiState { it.copy(layerMode = corridorLayer) }
+                                        }
+                                        else -> {
+                                            TelemetryStore.maps.startRouteCorridorDownload(
+                                                telemetry.depAirport!!,
+                                                telemetry.arrAirport!!,
+                                                corridorLayer
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    } else if (!readyDismissed) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .heightIn(min = 44.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(colors.surface.copy(alpha = 0.95f))
+                                .border(1.dp, colors.green.copy(alpha = 0.8f), RoundedCornerShape(22.dp))
+                                .padding(start = 14.dp, end = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Text(
-                                text = "GET",
-                                style = monoStyle(10.sp, FontWeight.ExtraBold, Color.Black),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.accent)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                text = "✓ READY FOR FLIGHT",
+                                style = monoStyle(10.sp, FontWeight.ExtraBold, colors.green),
+                                maxLines = 1,
+                                softWrap = false
                             )
+                            IconButton(
+                                onClick = { readyDismissed = true },
+                                modifier = Modifier.size(44.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss readiness pill",
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2199,6 +2335,33 @@ fun MapScreen(telemetry: TelemetryState) {
                     pendingClearTileLayer = null
                 }) { Text("CANCEL", color = colors.textMuted) }
             }
+        )
+    }
+}
+
+@Composable
+private fun PreFlightChip(
+    label: String,
+    ready: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = LocalCockpitColors.current
+    val tint = if (ready) colors.green else colors.amber
+    Box(
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.surface.copy(alpha = 0.94f))
+            .border(1.dp, tint.copy(alpha = 0.78f), RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = monoStyle(10.sp, FontWeight.ExtraBold, tint),
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

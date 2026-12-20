@@ -79,6 +79,9 @@ class MapDownloadManager(
     private val _globePackRevision = MutableStateFlow(0)
     val globePackRevision: StateFlow<Int> = _globePackRevision.asStateFlow()
 
+    @Volatile
+    private var lastInspectedCorridor: Triple<Airport, Airport, MapLayerMode>? = null
+
     val globeDayFile: File get() = File(mapsDir, "globe_day.jpg")
     val globeElevFile: File get() = File(mapsDir, "globe_elev.jpg")
     val globeNightFile: File get() = File(mapsDir, "globe_night.jpg")
@@ -237,6 +240,84 @@ class MapDownloadManager(
 
     fun clearTileCacheAsync(layer: MapLayerMode? = null) {
         downloadScope.launch { clearTileCache(layer) }
+    }
+
+    fun inspectRouteCorridorAsync(dep: Airport?, arr: Airport?, layer: MapLayerMode) {
+        decodeScope.launch { inspectRouteCorridor(dep, arr, layer) }
+    }
+
+    fun inspectRouteCorridor(dep: Airport?, arr: Airport?, layer: MapLayerMode) {
+        if (dep == null || arr == null || dep.code == arr.code) {
+            lastInspectedCorridor = null
+            _status.update {
+                it.copy(
+                    corridorCachedTiles = 0,
+                    corridorTotalTiles = 0,
+                    corridorRouteKey = ""
+                )
+            }
+            return
+        }
+        val effectiveLayer = if (layer == MapLayerMode.SATELLITE) MapLayerMode.SATELLITE else MapLayerMode.DARK_TILES
+        lastInspectedCorridor = Triple(dep, arr, effectiveLayer)
+        val tileLayerKey = if (effectiveLayer == MapLayerMode.SATELLITE) SAT_LAYER_KEY else DARK_LAYER_KEY
+        val routeKey = "${dep.code}-${arr.code}-${effectiveLayer.name}"
+        val (tiles, _) = computeRouteCorridorTiles(dep, arr)
+        var cached = 0
+        for ((z, x, y) in tiles) {
+            if (isValidCachedTileFile(tileFile(tileLayerKey, z, x, y))) {
+                cached++
+            }
+        }
+        _status.update {
+            it.copy(
+                corridorCachedTiles = cached,
+                corridorTotalTiles = tiles.size,
+                corridorRouteKey = routeKey
+            )
+        }
+    }
+
+    private fun reInspectLastCorridorIfPresent() {
+        val active = lastInspectedCorridor ?: return
+        inspectRouteCorridor(active.first, active.second, active.third)
+    }
+
+    /**
+     * Computes the exact list of `(z, x, y)` tiles covering a great-circle route corridor,
+     * capped at 650 tiles. Pure & reusable for both inspection and download/resume.
+     */
+    fun computeRouteCorridorTiles(
+        dep: Airport,
+        arr: Airport,
+        minZoom: Int = 3,
+        maxZoom: Int = 7
+    ): Pair<List<Triple<Int, Int, Int>>, Boolean> {
+        val totalDistKm = AviationMath.haversineMeters(dep.lat, dep.lon, arr.lat, arr.lon) / 1000.0
+        val maxAbsLat = max(abs(dep.lat), abs(arr.lat)).coerceAtMost(80.0)
+        val latScale = cos(Math.toRadians(maxAbsLat)).coerceAtLeast(0.25)
+        val tileCoords = LinkedHashSet<Triple<Int, Int, Int>>()
+        for (z in minZoom..maxZoom) {
+            val n = 1 shl z
+            val tileWidthKm = (40075.0 / n) * latScale
+            val steps = max(32, ceil(totalDistKm / (tileWidthKm * 0.45)).toInt()).coerceAtMost(600)
+            val arc = AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, steps)
+            val radius = if (z <= 5) 1 else 0
+            for ((lat, lon) in arc) {
+                val cx = lonToTileX(lon, z)
+                val cy = latToTileY(lat, z)
+                for (dx in -radius..radius) {
+                    for (dy in -radius..radius) {
+                        val tx = ((cx + dx) % n + n) % n
+                        val ty = (cy + dy).coerceIn(0, n - 1)
+                        tileCoords.add(Triple(z, tx, ty))
+                    }
+                }
+            }
+        }
+        val capped = tileCoords.size > 650
+        val limited = tileCoords.take(650)
+        return limited to capped
     }
 
     fun cancelDownloads() {
@@ -480,34 +561,10 @@ class MapDownloadManager(
         maxZoom: Int = 7
     ) = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
-            val tileLayerKey = if (layer == MapLayerMode.SATELLITE) SAT_LAYER_KEY else DARK_LAYER_KEY
-            val totalDistKm = AviationMath.haversineMeters(dep.lat, dep.lon, arr.lat, arr.lon) / 1000.0
-
-            val maxAbsLat = max(abs(dep.lat), abs(arr.lat)).coerceAtMost(80.0)
-            val latScale = cos(Math.toRadians(maxAbsLat)).coerceAtLeast(0.25)
-            val tileCoords = LinkedHashSet<Triple<Int, Int, Int>>()
-            for (z in minZoom..maxZoom) {
-                val n = 1 shl z
-                val tileWidthKm = (40075.0 / n) * latScale
-                val steps = max(32, ceil(totalDistKm / (tileWidthKm * 0.45)).toInt()).coerceAtMost(600)
-                val arc = AviationMath.greatCircleArc(dep.lat, dep.lon, arr.lat, arr.lon, steps)
-                val radius = if (z <= 5) 1 else 0
-                for ((lat, lon) in arc) {
-                    val cx = lonToTileX(lon, z)
-                    val cy = latToTileY(lat, z)
-                    for (dx in -radius..radius) {
-                        for (dy in -radius..radius) {
-                            val tx = ((cx + dx) % n + n) % n
-                            val ty = (cy + dy).coerceIn(0, n - 1)
-                            tileCoords.add(Triple(z, tx, ty))
-                        }
-                    }
-                }
-            }
-
-            // Cap at 650 tiles per click to be fast and polite to free tile servers
-            val capped = tileCoords.size > 650
-            val limited = tileCoords.take(650)
+            val effectiveLayer = if (layer == MapLayerMode.SATELLITE) MapLayerMode.SATELLITE else MapLayerMode.DARK_TILES
+            lastInspectedCorridor = Triple(dep, arr, effectiveLayer)
+            val tileLayerKey = if (effectiveLayer == MapLayerMode.SATELLITE) SAT_LAYER_KEY else DARK_LAYER_KEY
+            val (limited, capped) = computeRouteCorridorTiles(dep, arr, minZoom, maxZoom)
             downloadTiles(tileLayerKey, limited, "${dep.code}→${arr.code}", capped, maxCap = 650)
         }
     }
@@ -570,11 +627,46 @@ class MapDownloadManager(
         maxCap: Int = 650
     ) {
         cancelFlag.set(false)
+        val total = tiles.size.coerceAtLeast(1)
+        val existingTiles = ArrayList<File>(tiles.size)
+        val pendingTiles = ArrayList<Triple<Int, Int, Int>>(tiles.size)
+        for (coord in tiles) {
+            val file = tileFile(layerKey, coord.first, coord.second, coord.third)
+            if (isValidCachedTileFile(file)) {
+                existingTiles.add(file)
+            } else {
+                pendingTiles.add(coord)
+            }
+        }
+        val nowMs = System.currentTimeMillis()
+        for (file in existingTiles) {
+            runCatching { file.setLastModified(nowMs) }
+        }
+
+        val resumedCount = existingTiles.size
+        var ok = resumedCount
+        var done = resumedCount
+
+        if (pendingTiles.isEmpty()) {
+            _status.update {
+                it.copy(
+                    isDownloading = false,
+                    downloadProgress = 1f,
+                    downloadLabel = "",
+                    lastMessage = "Already cached ($total/$total tiles) for $label!"
+                )
+            }
+            refreshStatus()
+            reInspectLastCorridorIfPresent()
+            return
+        }
+
+        val verb = if (resumedCount > 0) "Resuming" else "Caching"
         _status.update {
             it.copy(
                 isDownloading = true,
-                downloadLabel = "Caching $label (${tiles.size} tiles)...",
-                downloadProgress = 0f,
+                downloadLabel = "$verb $label ($done/$total)...",
+                downloadProgress = done.toFloat() / total,
                 lastMessage = ""
             )
         }
@@ -582,84 +674,98 @@ class MapDownloadManager(
         var newlyWritten = 0
         var sinceLastRevision = 0
         try {
-            var done = 0
-            var ok = 0
             var consecutiveRateLimits = 0
             var rateLimitAborted = false
-            val total = tiles.size.coerceAtLeast(1)
+            var consecutiveNetworkErrors = 0
+            var networkLostAborted = false
 
-            for ((z, x, y) in tiles) {
+            for ((z, x, y) in pendingTiles) {
                 if (cancelFlag.get() || !currentCoroutineContext().isActive) {
-                    finishCancelled(notifyTilesChanged = newlyWritten > 0)
+                    finishCancelled(
+                        notifyTilesChanged = newlyWritten > 0,
+                        customMessage = "Paused $label ($ok/$total saved) — tap to resume."
+                    )
+                    reInspectLastCorridorIfPresent()
                     return
                 }
                 val file = tileFile(layerKey, z, x, y)
-                if (file.exists() && file.length() > 100) {
-                    runCatching { file.setLastModified(System.currentTimeMillis()) }
-                    ok++
-                } else {
-                    try {
-                        val urlStr = if (layerKey == SAT_LAYER_KEY) {
-                            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
-                        } else {
-                            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/$z/$y/$x"
+                try {
+                    val urlStr = if (layerKey == SAT_LAYER_KEY) {
+                        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/$z/$y/$x"
+                    } else {
+                        "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/$z/$y/$x"
+                    }
+                    var attempt = 0
+                    var tileRateLimited = false
+                    var tileSucceeded = false
+                    while (attempt <= 2) {
+                        if (cancelFlag.get() || !currentCoroutineContext().isActive) {
+                            finishCancelled(
+                                notifyTilesChanged = newlyWritten > 0,
+                                customMessage = "Paused $label ($ok/$total saved) — tap to resume."
+                            )
+                            reInspectLastCorridorIfPresent()
+                            return
                         }
-                        var attempt = 0
-                        var tileRateLimited = false
-                        while (attempt <= 2) {
-                            if (cancelFlag.get() || !currentCoroutineContext().isActive) {
-                                finishCancelled(notifyTilesChanged = newlyWritten > 0)
-                                return
-                            }
-                            val res = fetchBytes(urlStr, MAX_TILE_BYTES, requireImage = true)
-                            if (res.httpCode == 429 || res.httpCode == 503) {
-                                tileRateLimited = true
-                                if (attempt < 2) {
-                                    val backoffMs = res.retryAfterSec
-                                        ?.let { (it * 1000L).coerceIn(500L, 5_000L) }
-                                        ?: (1_000L shl attempt).coerceAtMost(5_000L)
-                                    delay(backoffMs)
-                                    attempt++
-                                    continue
-                                }
-                                break
-                            }
-                            tileRateLimited = false
-                            consecutiveRateLimits = 0
-                            val bytes = res.bytes
-                            if (bytes != null && bytes.size > 100 && isValidImageTileBytes(bytes)) {
-                                writeBytesAtomically(file, bytes)
-                                missingTiles.remove("$layerKey/$z/$x/$y")
-                                ok++
-                                newlyWritten++
-                                sinceLastRevision++
-                                if (sinceLastRevision >= 10) {
-                                    sinceLastRevision = 0
-                                    _tileRevision.update { it + 1 }
-                                }
+                        val res = fetchBytes(urlStr, MAX_TILE_BYTES, requireImage = true)
+                        if (res.httpCode == 429 || res.httpCode == 503) {
+                            tileRateLimited = true
+                            if (attempt < 2) {
+                                val backoffMs = res.retryAfterSec
+                                    ?.let { (it * 1000L).coerceIn(500L, 5_000L) }
+                                    ?: (1_000L shl attempt).coerceAtMost(5_000L)
+                                delay(backoffMs)
+                                attempt++
+                                continue
                             }
                             break
                         }
-                        if (tileRateLimited) {
-                            consecutiveRateLimits++
-                            if (consecutiveRateLimits >= 3) {
-                                rateLimitAborted = true
-                                break
+                        tileRateLimited = false
+                        consecutiveRateLimits = 0
+                        val bytes = res.bytes
+                        if (bytes != null && bytes.size > 100 && isValidImageTileBytes(bytes)) {
+                            writeBytesAtomically(file, bytes)
+                            missingTiles.remove("$layerKey/$z/$x/$y")
+                            ok++
+                            newlyWritten++
+                            sinceLastRevision++
+                            tileSucceeded = true
+                            consecutiveNetworkErrors = 0
+                            if (sinceLastRevision >= 10) {
+                                sinceLastRevision = 0
+                                _tileRevision.update { it + 1 }
                             }
+                        } else if (res.httpCode <= 0) {
+                            consecutiveNetworkErrors++
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        // Skip failed tile gracefully
+                        break
                     }
-                    delay(50)
+                    if (tileRateLimited) {
+                        consecutiveRateLimits++
+                        if (consecutiveRateLimits >= 3) {
+                            rateLimitAborted = true
+                            break
+                        }
+                    } else if (!tileSucceeded && consecutiveNetworkErrors >= 5) {
+                        networkLostAborted = true
+                        break
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    consecutiveNetworkErrors++
+                    if (consecutiveNetworkErrors >= 5) {
+                        networkLostAborted = true
+                        break
+                    }
                 }
+                delay(50)
                 done++
                 if (done % 4 == 0 || done == total) {
                     _status.update {
                         it.copy(
                             downloadProgress = done.toFloat() / total,
-                            downloadLabel = "Caching $label ($done/$total)..."
+                            downloadLabel = "$verb $label ($done/$total)..."
                         )
                     }
                 }
@@ -670,30 +776,59 @@ class MapDownloadManager(
                 _tileRevision.update { it + 1 }
             }
 
-            if (rateLimitAborted) {
-                DiagnosticsLogger.log("MAPS", "Aborted $label tile download after 3 consecutive rate-limit/503 responses ($ok/$total cached)")
-                _status.update {
-                    it.copy(
-                        isDownloading = false,
-                        downloadProgress = 0f,
-                        downloadLabel = "",
-                        lastMessage = "Tile server rate-limited; cached $ok/$total tiles for $label. Try again later."
-                    )
+            val capSuffix = if (capped) " (capped at $maxCap)" else ""
+            when {
+                networkLostAborted -> {
+                    DiagnosticsLogger.log("MAPS", "Aborted $label tile download after 5 consecutive network errors ($ok/$total saved)")
+                    _status.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = ok.toFloat() / total,
+                            downloadLabel = "",
+                            lastMessage = "Connection lost; $ok/$total saved for $label — tap to resume."
+                        )
+                    }
                 }
-            } else {
-                val capSuffix = if (capped) " (capped at $maxCap)" else ""
-                _status.update {
-                    it.copy(
-                        isDownloading = false,
-                        downloadProgress = 1f,
-                        downloadLabel = "",
-                        lastMessage = "Cached $ok/$total offline tiles for $label$capSuffix!"
-                    )
+                rateLimitAborted -> {
+                    DiagnosticsLogger.log("MAPS", "Aborted $label tile download after 3 consecutive rate-limit/503 responses ($ok/$total cached)")
+                    _status.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = 0f,
+                            downloadLabel = "",
+                            lastMessage = "Tile server rate-limited; cached $ok/$total tiles for $label. Try again later."
+                        )
+                    }
+                }
+                resumedCount > 0 -> {
+                    _status.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadLabel = "",
+                            lastMessage = "Resumed $label: +$newlyWritten new ($ok/$total cached)$capSuffix!"
+                        )
+                    }
+                }
+                else -> {
+                    _status.update {
+                        it.copy(
+                            isDownloading = false,
+                            downloadProgress = 1f,
+                            downloadLabel = "",
+                            lastMessage = "Cached $ok/$total offline tiles for $label$capSuffix!"
+                        )
+                    }
                 }
             }
             refreshStatus()
+            reInspectLastCorridorIfPresent()
         } catch (e: CancellationException) {
-            finishCancelled(notifyTilesChanged = newlyWritten > 0)
+            finishCancelled(
+                notifyTilesChanged = newlyWritten > 0,
+                customMessage = "Paused $label ($ok/$total saved) — tap to resume."
+            )
+            reInspectLastCorridorIfPresent()
             throw e
         } catch (e: Exception) {
             if (newlyWritten > 0) {
@@ -707,6 +842,7 @@ class MapDownloadManager(
                     lastMessage = "Tile download failed: ${e.message ?: "Check Wi-Fi"}"
                 )
             }
+            reInspectLastCorridorIfPresent()
         } finally {
             activeConnection.set(null)
             if (_status.value.isDownloading) {
@@ -744,6 +880,7 @@ class MapDownloadManager(
             _tileRevision.update { it + 1 }
             _status.update { it.copy(lastMessage = message) }
             refreshStatus()
+            reInspectLastCorridorIfPresent()
         }
     }
 
@@ -851,7 +988,7 @@ class MapDownloadManager(
         return File(tilesDir, "$layerKey/$z/$x/$y.png")
     }
 
-    private fun finishCancelled(notifyTilesChanged: Boolean = false) {
+    private fun finishCancelled(notifyTilesChanged: Boolean = false, customMessage: String? = null) {
         if (notifyTilesChanged) {
             _tileRevision.update { it + 1 }
         }
@@ -860,7 +997,7 @@ class MapDownloadManager(
                 isDownloading = false,
                 downloadProgress = 0f,
                 downloadLabel = "",
-                lastMessage = "Download cancelled."
+                lastMessage = customMessage ?: "Download cancelled."
             )
         }
         refreshStatus()
@@ -1008,6 +1145,35 @@ class MapDownloadManager(
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
         return boundsOpts.outWidth in 256..8192 && boundsOpts.outHeight in 128..4096
+    }
+
+    private fun isValidCachedTileFile(file: File): Boolean {
+        if (!file.exists() || file.length() <= 100L) return false
+        val header = ByteArray(12)
+        val read = try {
+            file.inputStream().use { it.read(header) }
+        } catch (_: Exception) {
+            runCatching { file.delete() }
+            return false
+        }
+        if (read < 12) {
+            runCatching { file.delete() }
+            return false
+        }
+        val isPng = header[0] == 0x89.toByte() && header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() && header[3] == 0x47.toByte() &&
+            header[4] == 0x0D.toByte() && header[5] == 0x0A.toByte() &&
+            header[6] == 0x1A.toByte() && header[7] == 0x0A.toByte()
+        val isJpeg = header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()
+        val isWebp = header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte() &&
+            header[8] == 'W'.code.toByte() && header[9] == 'E'.code.toByte() &&
+            header[10] == 'B'.code.toByte() && header[11] == 'P'.code.toByte()
+        if (!isPng && !isJpeg && !isWebp) {
+            runCatching { file.delete() }
+            return false
+        }
+        return true
     }
 
     private fun isValidImageTileBytes(bytes: ByteArray): Boolean {

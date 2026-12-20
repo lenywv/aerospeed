@@ -45,9 +45,9 @@ enum class HudColor(val label: String) {
 
 enum class MapLayerMode(val label: String) {
     VECTOR("VECTOR"),
-    DARK_TILES("DARK MAP"),
-    SATELLITE("SATELLITE"),
-    GLOBE("GLOBE")
+    DARK_TILES("DARK"),
+    SATELLITE("SAT"),
+    GLOBE("3D")
 }
 
 enum class Constellation(val shortCode: String, val displayName: String) {
@@ -145,6 +145,9 @@ data class MapPackStatus(
     val darkTileSizeMb: Float = 0f,
     val satTileCount: Int = 0,
     val satTileSizeMb: Float = 0f,
+    val corridorCachedTiles: Int = 0,
+    val corridorTotalTiles: Int = 0,
+    val corridorRouteKey: String = "",
     val isDownloading: Boolean = false,
     val downloadLabel: String = "",
     val downloadProgress: Float = 0f,

@@ -260,7 +260,7 @@ class AssetRepository(private val context: Context) {
                     else -> 0
                 }
                 if (score > 0) apt to score else null
-            }.sortedWith(compareByDescending<Pair<Airport, Int>> { it.second }.thenBy { it.first.code })
+            }.sortedByDescending { it.second }
                 .take(limit)
                 .map { it.first }
         }

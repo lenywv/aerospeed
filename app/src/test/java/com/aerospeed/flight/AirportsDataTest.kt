@@ -260,9 +260,9 @@ class AirportsDataTest {
     }
 
     @Test
-    fun airportsAssetHas197ValidUniqueEntriesWithValidIanaTimeZones() {
+    fun airportsAssetHasExpandedValidUniqueEntriesWithValidIanaTimeZones() {
         val airports = loadAirports()
-        assertEquals("Expected exactly 197 bundled airports", 197, airports.size)
+        assertTrue("Expected at least 3,000 bundled airports, got ${airports.size}", airports.size >= 3_000)
 
         val requiredKeys = setOf("c", "n", "co", "lat", "lon", "el", "tz", "al", "tzId")
         val rawEntries = StrictJsonParser.parseArray(resolveAssetFile("airports.json").readText(Charsets.UTF_8))
@@ -291,6 +291,15 @@ class AirportsDataTest {
             assertTrue("Blank tzId for ${apt.code}", tzId!!.isNotBlank())
             assertTrue("tzId '$tzId' for ${apt.code} not in ZoneId.getAvailableZoneIds()", tzId in availableZones)
             assertNotNull("ZoneId.of('$tzId') failed for ${apt.code}", ZoneId.of(tzId))
+        }
+
+        // Verify key global hubs + smaller regional commercial airports are present
+        val expectedCodes = listOf(
+            "DEL", "LHR", "JFK", "SIN", "DXB", "HND", "SYD",
+            "ZQN", "INV", "ASP", "KUU"
+        )
+        for (code in expectedCodes) {
+            assertTrue("Expected airport '$code' to be present", code in seenCodes)
         }
     }
 
